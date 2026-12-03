@@ -45,6 +45,7 @@ struct whisper_params {
     bool translate = false;
     bool detect_language = false;
     bool diarize = false;
+    bool no_speaker_labels = false; // #617: no "(speaker N) " in txt/srt/lrc/console
     bool tinydiarize = false;
     bool split_on_word = false;
     bool no_fallback = false;
@@ -491,7 +492,8 @@ struct whisper_params {
     // Runs the CTC aligner (canary-ctc / wav2vec2 / qwen3-fa) without
     // requiring an ASR model or transcription step.
     bool align_only = false;
-    std::string text_file; // path to .txt or .srt (text extracted, timestamps stripped)
+    std::string ultra_head; // optional separately converted Ultra local-head GGUF
+    std::string text_file;  // path to .txt or .srt (text extracted, timestamps stripped)
     // Output granularity: "word" = one entry per aligned word; "segment" =
     // one entry per input SRT cue (or per non-empty .txt line), re-timed
     // from the word alignment; "auto" = segment for .srt input, word otherwise.
@@ -564,6 +566,8 @@ struct whisper_params {
     // Machine-readable provenance (watermark + C2PA) is always retained.
     // CLI: --no-spoken-disclaimer   Server: "spoken_disclaimer": false
     bool tts_no_spoken_disclaimer = false;
+    // Internal neutral disclosure request: suppress reference environment fallback.
+    bool tts_force_neutral_voice = false;
 
     // Turn off the imperceptible AI-content watermark on TTS output.
     // Equivalent to the CRISPASR_NO_WATERMARK env var; both emit a one-time

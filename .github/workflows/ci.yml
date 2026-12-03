@@ -1,8 +1,8 @@
 name: CI
 
 # What runs when (docs/contributing.md, "CI: what runs when"):
-#   - docs-only changes (*.md, docs/** except JSON receipts, hf_readmes/**)
-#     do not start this workflow at all;
+#   - main docs/ and lanes/ changes do not start this workflow, except for
+#     two historical JSON fixtures read by unit tests; PR coverage stays broader;
 #   - every other change runs the `changes` job plus the cheap Linux tier:
 #     linux-x86_64 (CPU build + smoke) and linux-unit (the unit tier);
 #   - native changes (C/C++/ObjC/CUDA/Metal/shader sources, any CMake file,
@@ -21,7 +21,10 @@ on:
       - '**'
       - '!**.md'
       - '!docs/**'
-      - 'docs/**.json'        # receipts some unit tests read
+      - '!lanes/**'
+      # These two JSON receipts are inputs to model-free tests.
+      - 'docs/historical/data2vec-avx512-controls-2026-10-28.json'
+      - 'docs/historical/musa-sdk52-2026-10-26.json'
       - '!hf_readmes/**'
       - '!LICENSE'
       - '!AUTHORS'
@@ -40,9 +43,8 @@ on:
 # manual runs get their own group (run_id), so they are never cancelled.
 # Literal `ci-yml` prefix: build.yml is also named "CI" (see its note).
 concurrency:
-  group: ci-yml-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
+  group: ci-yml-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && (github.event_name == 'push' || github.event_name == 'pull_request') }}
 jobs:
   # Path gate for the expensive legs below. Fail-open: dispatch, a new or
   # force-pushed base, or any error answers native=true.
@@ -51,6 +53,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       native: ${{ steps.filter.outputs.native }}
+      windows_unicode: ${{ steps.filter.outputs.windows_unicode }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -99,6 +102,12 @@ jobs:
               - 'tools/test_vulkan_sdk_download.py'
               - '.github/workflows/ci.yml'
               - '.github/scripts/ci_changes.py'
+              - 'tests/test_windows_unicode_inference.py'
+            windows_unicode:
+              - 'src/core/gguf_loader.cpp'
+              - 'src/core/gguf_loader.h'
+              - 'src/core/gguf_file.h'
+              - 'tests/test_windows_unicode_inference.py'
         run: python3 .github/scripts/ci_changes.py >> "$GITHUB_OUTPUT"
 
   # The configuration the shipped CUDA packages are built in — and, until
@@ -142,6 +151,27 @@ jobs:
           mkdir -p "$stage"
           find build-dl \( -type f -o -type l \) -name '*.so*' -exec cp -L {} "$stage/" \;
           python3 tests/test_packaged_backend_discovery.py --library "$stage/libcrispasr.so"
+
+      - name: A GPU plugin that cannot load is explained, not silently skipped (#606)
+        run: |
+          # The CUDA 13 package on a host with only the driver: libggml-cuda.so is
+          # there, libcublas.so.13 is not, and the CLI used to fall back to the CPU
+          # without a word. Fake that plugin: link it against a stub
+          # libcublas.so.13, then delete the stub.
+          t="$RUNNER_TEMP/gpu606"; mkdir -p "$t/stub"
+          cp build-dl/bin/crispasr "$t/"
+          find build-dl \( -type f -o -type l \) -name '*.so*' -exec cp -P {} "$t/" \;
+          echo 'int cublasCreate_v2(void){return 0;}' > "$t/stub/c.c"
+          gcc -shared -fPIC -Wl,-soname,libcublas.so.13 -o "$t/stub/libcublas.so.13" "$t/stub/c.c"
+          echo 'int cublasCreate_v2(void); int ggml_backend_init(void){return cublasCreate_v2();}' > "$t/stub/g.c"
+          gcc -shared -fPIC -o "$t/libggml-cuda.so" "$t/stub/g.c" -L"$t/stub" -l:libcublas.so.13
+          rm -rf "$t/stub"
+          "$t/crispasr" --diag > "$t/diag.txt" 2>&1 || true
+          sed -n '/did not register/,$p' "$t/diag.txt"
+          grep -q 'libcublas.so.13' "$t/diag.txt"
+          grep -q 'apt install cuda-cudart-13-0 libcublas-13-0' "$t/diag.txt"
+          "$t/crispasr" -m /nonexistent.bin -f samples/jfk.wav > /dev/null 2> "$t/run.txt" || true
+          grep 'CUDA backend not available' "$t/run.txt"
 
   # ====================================================================
   # Linux x86_64 (CPU)
@@ -218,6 +248,9 @@ jobs:
       # packaging scripts. Without it that test SKIPs, and a skip is
       # indistinguishable from a pass in the summary — which is how the release
       # packaging went unobserved in the first place.
+      - name: Check main CI path filter controls
+        run: python3 tests/test_ci_main_path_filters.py
+
       - name: Install dependencies
         run: bash tools/ci-apt.sh update && bash tools/ci-apt.sh install -y cmake ninja-build g++ libopenblas-dev patchelf
 
@@ -226,12 +259,6 @@ jobs:
           python3 -m pip install clang-format==18.1.8
           ln -s "$(command -v clang-format)" "$RUNNER_TEMP/clang-format-18"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
-
-      # The generated capability catalogue includes the optional ONNX adapters.
-      # Its exact drift check needs the same complete roster, not a native-only
-      # build that omits four rows. Other platform jobs retain native-only builds.
-      - name: Fetch pinned ONNX Runtime SDK for the complete capability check
-        run: bash scripts/fetch_onnxruntime.sh "$RUNNER_TEMP/onnxruntime-sdk"
 
       # Examples/server stay at their defaults: some tests link `common`, which
       # lives under examples/, so switching them off would break configure.
@@ -242,7 +269,6 @@ jobs:
           -DGGML_NATIVE=OFF
           -DGGML_OPENBLAS=ON
           -DCRISPASR_BUILD_TESTS=ON
-          -DCRISPASR_ONNXRUNTIME_ROOT="$RUNNER_TEMP/onnxruntime-sdk"
 
       - name: Check Python unit registration
         run: |
@@ -277,6 +303,11 @@ jobs:
 
       - name: Check production GPU backend/device selection without hardware
         run: python3 tests/test_gpu_backend_selection.py -v
+
+      # #568: string-named Metal kernels lost in a kernel-file split only fail
+      # on real Apple GPUs, which hosted runners do not have.
+      - name: Metal kernels named by host code exist
+        run: python3 tests/test_metal_kernel_names.py -v
 
       - name: CANN model validator false-success and archive controls
         run: python3 tests/test_cann_model_validator.py -v
@@ -367,6 +398,7 @@ jobs:
           CRISPASR_LIB="$PWD/$library" python3 tests/test_python_wrapper_operations.py -v
           python3 tests/test_python_speaker_primitives.py -v
           python3 tests/test_python_audio_utilities.py -v
+          python3 tests/test_convert_silero_version.py -v
           python3 tools/check-python-api-coverage.py --library "$PWD/$library"
           python3 tests/test_python_legacy_pointer.py -v
           CRISPASR_LIB_PATH="$PWD/$library" python3 -m pytest -q tests/test_binding_parity.py tests/test_python_binding_utils.py tests/test_python_helpers.py tests/test_python_audio_resample.py
@@ -675,10 +707,10 @@ jobs:
       # path (CreateDirectoryA branch in src/speaker_db.cpp) and the
       # tests/test-speaker-db.cpp _WIN32 make_temp_dir() path.
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCRISPASR_BUILD_TESTS=ON
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCRISPASR_BUILD_TESTS=ON -DBUILD_SHARED_LIBS=ON
 
       - name: Build
-        run: cmake --build build --config Release --target crispasr-cli -j $env:NUMBER_OF_PROCESSORS
+        run: cmake --build build --config Release --target crispasr-cli --target crispasr-lib -j $env:NUMBER_OF_PROCESSORS
 
       - name: Smoke test
         run: .\build\bin\Release\crispasr.exe --list-backends
@@ -697,6 +729,46 @@ jobs:
 
       - name: Run speaker-db unit tests
         run: ctest --test-dir build -C Release -R "speaker|cluster|centroid|whisper_params" -E "live|NOT_BUILT" --output-on-failure --timeout 120
+
+      - name: Build GGUF file path test
+        run: cmake --build build --config Release --target test-gguf-file -j $env:NUMBER_OF_PROCESSORS
+
+      - name: Test GGUF file paths on Windows
+        run: ctest --test-dir build -C Release -R "^test-gguf-file$" --no-tests=error --output-on-failure --timeout 120
+
+      # Exercise the production Session C ABI too; helper-only file I/O cannot
+      # establish that a UTF-8 model path opens and transcribes through bindings.
+      - uses: actions/setup-python@v6
+        if: needs.changes.outputs.windows_unicode != 'false'
+        with:
+          python-version: '3.12'
+
+      - name: Install path inference test dependency
+        if: needs.changes.outputs.windows_unicode != 'false'
+        run: python -m pip install numpy==2.2.6
+
+      - name: Compare ASCII and Unicode model paths through the session C ABI
+        if: needs.changes.outputs.windows_unicode != 'false'
+        timeout-minutes: 15
+        env:
+          PYTHONPATH: ${{ github.workspace }}/python
+          PYTHONUTF8: '1'
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          CHECKOUT_SHA: ${{ github.sha }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: >-
+          python tests/test_windows_unicode_inference.py
+          --dll build/bin/Release/crispasr.dll
+          --wav samples/jfk.wav
+          --output windows-unicode-inference.json
+
+      - name: Upload Unicode session inference result
+        if: always() && needs.changes.outputs.windows_unicode != 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-unicode-inference
+          path: windows-unicode-inference.json
+          if-no-files-found: warn
 
   # ====================================================================
   # iOS (cross-compile gate — no runtime test)

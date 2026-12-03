@@ -378,6 +378,11 @@ struct voxcpm2_context {
     ggml_backend_buffer_t gpu_weight_buf = nullptr;
     std::map<std::string, ggml_tensor*> gpu_tensors;
     bool has_gpu_weights = false;
+    // Discrete GPU: the TSLM/LocEnc/LocDiT block tensors (".blk.") live only in
+    // gpu_tensors; ctx->tensors maps them to the GPU copies, so their ->data
+    // is not host memory. Saves a full host copy of the LMs (~RAM = VRAM).
+    // CRISPASR_VOXCPM2_HOST_WEIGHTS=1 restores the full host copy.
+    bool host_blk_dropped = false;
 
     // Runtime params
     int n_threads = 4;
@@ -872,7 +877,17 @@ static void bidir_attn_full(const float* x_in, int T, int d, ggml_tensor* q_w, g
 // TSLM layer — single-token causal decode with KV cache
 // ---------------------------------------------------------------------------
 
+static void vox_abort_no_host_blk(const char* fn) {
+    fprintf(stderr,
+            "voxcpm2: %s needs host copies of the block weights, which are GPU-only; "
+            "rerun with CRISPASR_VOXCPM2_HOST_WEIGHTS=1\n",
+            fn);
+    abort();
+}
+
 static void tslm_layer_step(voxcpm2_context* ctx, int layer, float* hidden, int pos, ggml_backend_t cpu_be) {
+    if (ctx->host_blk_dropped)
+        vox_abort_no_host_blk(__func__);
     const vox_hparams& hp = ctx->hp;
     const vox_lm_layer& L = ctx->weights.tslm_layers[layer];
     int d = (int)hp.tslm_d_model;
@@ -2041,6 +2056,8 @@ static std::vector<float> fsq_forward(voxcpm2_context* ctx, const float* x, ggml
 // ---------------------------------------------------------------------------
 
 static std::vector<float> locenc_forward(voxcpm2_context* ctx, const float* patch, ggml_backend_t cpu_be) {
+    if (ctx->host_blk_dropped)
+        vox_abort_no_host_blk(__func__);
     const vox_hparams& hp = ctx->hp;
     const vox_weights& W = ctx->weights;
     int d = (int)hp.locenc_d_model; // 1024
@@ -2421,6 +2438,8 @@ static std::vector<float> sinusoidal_time_emb(float t_scalar, int dim) {
 
 static std::vector<float> locdit_forward(voxcpm2_context* ctx, const float* x_raw, const float* mu, float t_scalar,
                                          const float* cond_raw, float dt_scalar, ggml_backend_t cpu_be) {
+    if (ctx->host_blk_dropped)
+        vox_abort_no_host_blk(__func__);
     const vox_hparams& hp = ctx->hp;
     const vox_weights& W = ctx->weights;
     int d = (int)hp.locdit_d_model; // 1024
@@ -4188,7 +4207,28 @@ static bool vae_wn_init_ggml(voxcpm2_context* ctx) {
     // Create the ggml_tensor metadata first (no_alloc=true), then alloc backend buffer.
     auto& M = ctx->vae_wn_ggml_tensors;
 
+    auto is_convt_key = [](const std::string& k) {
+        // "vae.dec.layer.{2..7}.block.1" - the six ConvTranspose1d upsamplers
+        static const std::string pre = "vae.dec.layer.", suf = ".block.1";
+        return k.size() == pre.size() + 1 + suf.size() && k.compare(0, pre.size(), pre) == 0 && k[pre.size()] >= '2' &&
+               k[pre.size()] <= '7' && k.compare(pre.size() + 1, suf.size(), suf) == 0;
+    };
+
     for (const auto& e : wn_entries) {
+        if (is_convt_key(e.key)) {
+            // The six upsamplers only run through the decomposed col2im path, so
+            // allocate them directly in its permuted [IC, K*OC] layout (K=ksize,
+            // OC=e.in_ch, IC=e.out_ch) and never upload the unpermuted copy:
+            // 168 MB less VRAM and upload on every start (#461).
+            ggml_tensor* tp =
+                ggml_new_tensor_2d(ctx->vae_wn_ggml_ctx, GGML_TYPE_F32, e.out_ch, (int64_t)e.ksize * e.in_ch);
+            if (!tp) {
+                return false;
+            }
+            ggml_set_name(tp, (e.key + ".perm").c_str());
+            M[e.key + ".perm"] = tp;
+            continue;
+        }
         // Tensor shape: depthwise → ne=[K, 1, C]; otherwise ne=[K, in_ch, out_ch].
         // For the transposed-conv entries we passed out_ch (= legacy "Cc" arg) as
         // wn_reconstruct's out_ch — but wn_reconstruct emits buffer with layout
@@ -4284,13 +4324,6 @@ static bool vae_wn_init_ggml(voxcpm2_context* ctx) {
 
     // Now populate. WN convs: reconstruct from g/v, write into the tensor.
     double t_fetch = 0, t_wn = 0, t_up = 0, t_perm = 0; // CRISPASR_VOXCPM2_BENCH split (#461)
-    auto is_convt_key = [](const std::string& k) {
-        // "vae.dec.layer.{2..7}.block.1" - the six ConvTranspose1d upsamplers
-        static const std::string pre = "vae.dec.layer.", suf = ".block.1";
-        return k.size() == pre.size() + 1 + suf.size() && k.compare(0, pre.size(), pre) == 0 && k[pre.size()] >= '2' &&
-               k[pre.size()] <= '7' && k.compare(pre.size() + 1, suf.size(), suf) == 0;
-    };
-    std::map<std::string, std::unique_ptr<float[]>> host_perm;
     for (const auto& e : wn_entries) {
         auto c0 = std::chrono::steady_clock::now();
         const float* g = vae_tensor_f32(T, e.g_name);
@@ -4301,17 +4334,17 @@ static bool vae_wn_init_ggml(voxcpm2_context* ctx) {
         auto c1 = std::chrono::steady_clock::now();
         std::vector<float> w = wn_reconstruct(g, v, e.out_ch, e.in_ch, e.ksize);
         auto c2 = std::chrono::steady_clock::now();
-        ggml_backend_tensor_set(M[e.key], w.data(), 0, w.size() * sizeof(float));
-        auto c3 = std::chrono::steady_clock::now();
+        auto c3 = c2;
         if (is_convt_key(e.key)) {
-            // Permute for the decomposed transposed-conv path straight from the
-            // host copy: tensor ne = [K, e.in_ch, e.out_ch] = [K, OC, IC] of
-            // core_convt's layout. Saves downloading 168 MB back from the GPU
-            // just to permute it (#461).
+            // Permute on the host straight from the reconstructed weight
+            // (layout [K, OC, IC] of core_convt) and upload only that (#461).
             const float* wp = w.data();
             auto buf = std::make_unique<float[]>(w.size());
             core_convt::permute_convt1d_host([wp](size_t i) { return wp[i]; }, buf.get(), e.ksize, e.in_ch, e.out_ch);
-            host_perm[e.key] = std::move(buf);
+            ggml_backend_tensor_set(M[e.key + ".perm"], buf.get(), 0, w.size() * sizeof(float));
+        } else {
+            ggml_backend_tensor_set(M[e.key], w.data(), 0, w.size() * sizeof(float));
+            c3 = std::chrono::steady_clock::now();
         }
         auto c4 = std::chrono::steady_clock::now();
         t_fetch += std::chrono::duration<double, std::milli>(c1 - c0).count();
@@ -4383,56 +4416,6 @@ static bool vae_wn_init_ggml(voxcpm2_context* ctx) {
             for (int c = 0; c < C; c++)
                 bv[c] = be[(size_t)sr_bucket * C + c];
             ggml_backend_tensor_set(M[sr_pfx + ".sr_bias"], bv.data(), 0, bv.size() * sizeof(float));
-        }
-    }
-
-    // Permute ConvTranspose1d upsample weights for decomposed col2im path.
-    // The 6 transposed conv weights are stored in M as "vae.dec.layer.{2..7}.block.1".
-    {
-        const int n = 6;
-        ggml_tensor* srcs[6];
-        ggml_tensor** dsts[6];
-        // Temporary storage for the permuted weight pointers; they'll be
-        // inserted into M after the batch call.
-        ggml_tensor* perm_ptrs[6] = {};
-        for (int b = 0; b < n; b++) {
-            std::string key = "vae.dec.layer." + std::to_string(b + 2) + ".block.1";
-            auto it = M.find(key);
-            srcs[b] = (it != M.end()) ? it->second : nullptr;
-            dsts[b] = &perm_ptrs[b];
-        }
-        voxcpm2_bench_stage st("vae.wn perm_upload");
-        bool have_all = true;
-        for (int b = 0; b < n; b++)
-            have_all = have_all && srcs[b] && host_perm.count(ggml_get_name(srcs[b]));
-        if (have_all) {
-            ggml_init_params pp = {ggml_tensor_overhead() * (size_t)n + 4096, nullptr, true};
-            ctx->vae_perm_ctx = ggml_init(pp);
-            for (int b = 0; b < n; b++) {
-                const int K = (int)srcs[b]->ne[0], OC = (int)srcs[b]->ne[1], IC = (int)srcs[b]->ne[2];
-                perm_ptrs[b] = ggml_new_tensor_2d(ctx->vae_perm_ctx, GGML_TYPE_F32, IC, K * OC);
-            }
-            ctx->vae_perm_buf = ggml_backend_alloc_ctx_tensors(ctx->vae_perm_ctx, ctx->backend);
-            if (!ctx->vae_perm_buf) {
-                ggml_free(ctx->vae_perm_ctx);
-                ctx->vae_perm_ctx = nullptr;
-                for (int b = 0; b < n; b++)
-                    perm_ptrs[b] = nullptr;
-                have_all = false;
-            } else {
-                for (int b = 0; b < n; b++)
-                    ggml_backend_tensor_set(perm_ptrs[b], host_perm[ggml_get_name(srcs[b])].get(), 0,
-                                            ggml_nbytes(perm_ptrs[b]));
-            }
-        }
-        if (!have_all)
-            core_convt::permute_convt1d_weights_batch(srcs, dsts, n, ctx->backend, &ctx->vae_perm_ctx,
-                                                      &ctx->vae_perm_buf);
-        for (int b = 0; b < n; b++) {
-            if (perm_ptrs[b]) {
-                std::string key = "vae.dec.layer." + std::to_string(b + 2) + ".block.1.perm";
-                M[key] = perm_ptrs[b];
-            }
         }
     }
 
@@ -4657,8 +4640,7 @@ static std::vector<float> vae_decode_graph(voxcpm2_context* ctx, const std::vect
         {
             ggml_tensor* wp = Wget(lp + ".block.1.perm");
             if (wp) {
-                ggml_tensor* w = Wget(lp + ".block.1");
-                const int K = w ? (int)w->ne[0] : 2 * up_rates[b];
+                const int K = (int)(wp->ne[1] / vae_decoder_block_out_ch(b));
                 cur = core_convt::convt1d_decomp_tf(ctx0, cur, wp, Bias(lp + ".block.1"), up_rates[b], K,
                                                     /*crop_left=*/0, /*crop_right=*/K - up_rates[b]);
             } else {
@@ -6164,6 +6146,12 @@ static std::vector<int32_t> vox_tokenize(const vox_tokenizer& tok, const std::st
 // Model loading — two-pass GGUF
 // ---------------------------------------------------------------------------
 
+static bool vox_is_host_tensor(const char* name, void*) {
+    // RALM keeps its host blocks: its prefill runs eagerly on the CPU even
+    // with a GPU backend (ralm_prefill_multi).
+    return strstr(name, ".blk.") == nullptr || strncmp(name, "ralm.", 5) == 0;
+}
+
 static bool vox_is_vae_tensor(const char* name, void*) {
     return name && std::strncmp(name, "vae.", 4) == 0;
 }
@@ -6399,16 +6387,44 @@ static bool vox_load_weights(voxcpm2_context* ctx, const char* path) {
             weight_backend = ctx->backend_cpu;
         }
     }
+    // Discrete GPU: load every tensor straight to the GPU, and only the
+    // non-block tensors (embeddings, norms, projections, heads, VAE) to the
+    // host for the CPU-side paths.
+    const char* host_env = getenv("CRISPASR_VOXCPM2_HOST_WEIGHTS");
+    bool split_host =
+        !ctx->vae_only && ctx->backend && weight_backend != ctx->backend && !(host_env && host_env[0] == '1');
+    if (split_host) {
+        WeightLoad gl;
+        if (load_weights(path, ctx->backend, "voxcpm2", gl)) {
+            ctx->gpu_ggml_ctx = gl.ctx;
+            ctx->gpu_weight_buf = gl.buf;
+            ctx->gpu_tensors = std::move(gl.tensors);
+        } else {
+            fprintf(stderr, "voxcpm2: GPU weight load failed — keeping a full host copy\n");
+            split_host = false;
+        }
+    }
     WeightLoad wl;
-    const bool loaded = ctx->vae_only
-                            ? load_weights_filtered(path, weight_backend, vox_is_vae_tensor, nullptr, "voxcpm2-vae", wl)
-                            : load_weights(path, weight_backend, "voxcpm2", wl);
+    bool loaded;
+    if (ctx->vae_only)
+        loaded = load_weights_filtered(path, weight_backend, vox_is_vae_tensor, nullptr, "voxcpm2-vae", wl);
+    else if (split_host)
+        loaded = load_weights_filtered(path, weight_backend, vox_is_host_tensor, nullptr, "voxcpm2", wl);
+    else
+        loaded = load_weights(path, weight_backend, "voxcpm2", wl);
     if (!loaded)
         return false;
 
     ctx->ggml_ctx = wl.ctx;
     ctx->weight_buf = wl.buf;
     ctx->tensors = std::move(wl.tensors);
+
+    if (split_host) {
+        for (const auto& [name, t] : ctx->gpu_tensors)
+            if (!ctx->tensors.count(name))
+                ctx->tensors[name] = t;
+        ctx->host_blk_dropped = true;
+    }
 
     auto& T = ctx->tensors;
     vox_weights& W = ctx->weights;
@@ -7366,24 +7382,30 @@ static struct voxcpm2_context* voxcpm2_init_internal(const char* path_model, str
     if (needs_gpu_mirror) {
         ggml_backend_buffer_type_t gpu_buft = ggml_backend_get_default_buffer_type(ctx->backend);
 
+        // vox_load_weights normally loads the GPU copy directly (preloaded);
+        // otherwise mirror the full host copy.
+        const bool preloaded = ctx->gpu_weight_buf != nullptr;
+
         // 1. Allocate a GPU ggml context with mirror tensors.
-        size_t ctx_size = ctx->tensors.size() * ggml_tensor_overhead() + 1024;
-        ggml_init_params ip = {ctx_size, nullptr, /*no_alloc=*/true};
-        ctx->gpu_ggml_ctx = ggml_init(ip);
-        if (!ctx->gpu_ggml_ctx) {
-            fprintf(stderr, "voxcpm2: failed to create GPU mirror context\n");
-            voxcpm2_free(ctx);
-            return nullptr;
-        }
+        if (!preloaded) {
+            size_t ctx_size = ctx->tensors.size() * ggml_tensor_overhead() + 1024;
+            ggml_init_params ip = {ctx_size, nullptr, /*no_alloc=*/true};
+            ctx->gpu_ggml_ctx = ggml_init(ip);
+            if (!ctx->gpu_ggml_ctx) {
+                fprintf(stderr, "voxcpm2: failed to create GPU mirror context\n");
+                voxcpm2_free(ctx);
+                return nullptr;
+            }
 
-        for (auto& [name, cpu_t] : ctx->tensors) {
-            ggml_tensor* gpu_t = ggml_dup_tensor(ctx->gpu_ggml_ctx, cpu_t);
-            ggml_set_name(gpu_t, name.c_str());
-            ctx->gpu_tensors[name] = gpu_t;
-        }
+            for (auto& [name, cpu_t] : ctx->tensors) {
+                ggml_tensor* gpu_t = ggml_dup_tensor(ctx->gpu_ggml_ctx, cpu_t);
+                ggml_set_name(gpu_t, name.c_str());
+                ctx->gpu_tensors[name] = gpu_t;
+            }
 
-        // 2. Allocate GPU buffer for all mirror tensors.
-        ctx->gpu_weight_buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx->gpu_ggml_ctx, gpu_buft);
+            // 2. Allocate GPU buffer for all mirror tensors.
+            ctx->gpu_weight_buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx->gpu_ggml_ctx, gpu_buft);
+        }
         if (!ctx->gpu_weight_buf) {
             fprintf(stderr, "voxcpm2: failed to allocate GPU weight buffer — "
                             "falling back to CPU\n");
@@ -7395,7 +7417,7 @@ static struct voxcpm2_context* voxcpm2_init_internal(const char* path_model, str
             // 3. Copy data CPU → GPU.
             for (auto& [name, cpu_t] : ctx->tensors) {
                 auto it = ctx->gpu_tensors.find(name);
-                if (it != ctx->gpu_tensors.end()) {
+                if (!preloaded && it != ctx->gpu_tensors.end()) {
                     ggml_backend_tensor_copy(cpu_t, it->second);
                 }
             }

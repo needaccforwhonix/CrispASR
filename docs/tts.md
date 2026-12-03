@@ -55,6 +55,7 @@ can reduce speech quality.
 | [`kokoro`](#kokoro--multilingual-smallest) | Smallest + fastest. 82 M-param StyleTTS2-derived model. Multilingual via built-in G2P or espeak-ng (dlopen/popen fallback). | No (preset voice packs) | Manual `wget` (no `-m auto`) |
 | [`qwen3-tts`](#qwen3-tts--voice-cloning-highest-fidelity) | Highest fidelity / strongest cloning. Speech-LLM (talker + code predictor + 12 Hz codec). Default voice auto-downloaded with `-m auto`; or supply your own WAV + ref-text. | Optional (auto default voice; or WAV + ref-text or baked voice GGUF) | ~1.3 GB via `-m auto` |
 | **`miotts`** | MioTTS-0.6B (Qwen3 LLM + MioCodec-v2). EN/JA. Single GGUF, model-derived output rate (44.1 kHz for MioCodec-v2; 24 kHz for legacy codecs). Codec-aware mixed quantization (LLM Q4_K + codec F16). | Preset embeddings via `--voice preset.emb.gguf` (required for intelligible speech) | ~793 MB Q8_0 + tokenizer via `-m auto`; 502 MB Q4_K also available |
+| **`zonos3`** | Zyphra ZONOS3-Mini: 9 Gated-DeltaNet + 2 global-attention layers with Full AttnRes and a latent 64-expert top-2 MoE, 10x4096 delayed codes at 15 Hz, mossdual iSTFT codec. Multilingual. Runs Zyphra's published GGUFs unchanged. | 192-d speaker embeddings via `--voice <name>.embedding.npy` (or `--voice Imogen --voice-dir gguf/voices`); no voice = unconditioned | `gguf/backbone-ptq.gguf` (633 MB) + `gguf/zac-keep2.gguf` (431 MB) from `Zyphra/ZONOS3-Mini` |
 | **`arktts`** | Audio8-TTS-Realistic-0.6b (Edge0/Audio8-TTS). 28-layer Dual-AR backbone + 8-layer fast subnetwork predicting 10 acoustic codebooks, causal Snake + ConvNeXt vocoder producing 44.1 kHz audio. Chunked causal decoding bounds memory (<2.5 GB) for arbitrary durations. | Reference audio WAV (`--prompt ref.wav --context "ref text"`) | ~1.28 GB Q4_K / ~1.49 GB Q8_0 / ~1.88 GB F16 via `-m auto` |
 | **`moss-tts`** | MOSS-TTS-v1.5 (MossTTSDelay): Qwen3-8B backbone emitting 32 RVQ audio codebooks under a delay pattern, decoded by a 1.6B transformer codec. Needs the codec companion (`--codec-model`, or auto-downloaded/sibling). | Yes — `--voice ref.wav` (the codec encoder clones the reference speaker) | ~5 GB Q4_K backbone + ~3.5 GB F16 codec via `-m auto` |
 | **`moss-tts-local`** | MOSS-TTS-Local-Transformer-v1.5 (MossTTSLocal, 4B): Qwen3-4B backbone + a 1-layer local/depth transformer that autoregressively emits 12 RVQ codebooks per frame (RQ-Transformer; no delay pattern), decoded to 48 kHz stereo by MOSS-Audio-Tokenizer-v2 (downmixed to mono). Needs the codec companion (`--codec-model`, or auto-downloaded/sibling). | `--voice ref.wav --i-have-rights` (needs the encoder-carrying codec, `--codec-model moss-tts-local-v1.5-codec-enc.gguf`; the plain `-codec.gguf` is decode-only and falls back to the default voice) | ~9.1 GB F16 backbone + ~2.1 GB codec via `-m auto` (F16 is the reliable target; Q4_K long-form runs away) |
@@ -131,7 +132,7 @@ object pipeline. To test raw streaming in `cmd.exe`, request
 | **`lfm2-audio`** | LiquidAI LFM2.5-Audio 1.5B: FastConformer encoder + LFM2 hybrid conv+attention backbone + 6L depthformer (8-codebook Mimi) + ISTFT detokenizer → 24 kHz. Interleaved text+audio generation. Also does ASR and speech-to-speech. LFM Open License v1.0 ($10M revenue cap). | No | ~1.5 GB Q4_K (JP) / ~1.6 GB Q5_K (EN) + ~157 MB detokenizer companion |
 | [`dots-tts`](#dotstts--voice-cloning-and-performance) | rednote-hilab dots.tts-soar: Qwen2.5-1.5B LLM + 24L VAESemanticEncoder + 18L DiT flow-matching head (16-step Euler CFG) + BigVGAN vocoder → 48 kHz. Continuous-latent AR (patch-by-patch). Apache-2.0. **The CFG flow-match needs an F16 DiT — a full-q8 core derails; use the mixed quant (`crispasr-quantize` keeps the DiT at F16, quantizes the LLM+PatchEncoder to Q8_0 or Q4_K).** CAM++ reference-WAV voice cloning is supported when the speaker companion is present. | Yes (`--voice ref.wav --i-have-rights`) | ~3.1 GB mixed-Q8 / ~2.2 GB mixed-Q4_K core + 330–345 MB vocoder companion |
 | [`fireredtts3`](architecture.md#fireredtts3) | FireRedTeam/FireRedTTS3: Qwen3-1.7B LLM + 8L PatchEncoder + 11L DiT flow head over continuous 64-d 25 Hz RedAE latents; RedAE Qwen3 encoder/decoder + Vocos ISTFT head -> 24 kHz; CAM++ 512-d speaker encoder. Zero-shot ICL voice cloning (24 languages + 21 Chinese dialects): `--voice ref.wav --ref-text "<transcript>"` (auto-transcribed when --ref-text is absent); without `--voice`, a default English prompt baked into the core GGUF is used. Apache-2.0. **Like dots-tts, the DiT flow head must stay F16 — `crispasr-quantize` quantizes only the LLM backbone.** | Yes (`--voice ref.wav --i-have-rights`) | ~1.6 GB mixed-Q4_K core + ~1.0 GB RedAE companion |
-| **`bt2-tts`** | MediaTek Breeze-TTS-2 (BreezeBlue): T5Gemma2 text encoder + Sesame-style backbone/depth AR decoder over qwen3-tts-tokenizer-12hz codec codes (16 codebooks @ 12 Hz) → 24 kHz. Plain TTS, Voice Clone (reference clip + its transcript), Voice Design (`--tts-instruct "<style prose>"`) and Voice Direction (both together). `--tts-cfg-scale` is upstream's `--cfg-scale`: unset or 1 runs the instruction prompt alone, 4 is upstream's suggestion to strengthen instruction-following and doubles the decode cost. **NON-COMMERCIAL use only** — BreezeBlue Research and Non-Commercial License v1.1; quantization is a Derivative Model under §1.3, so the GGUFs inherit the terms. Default q4_k: an A/B against q8_0 and f16 found q4_k and q8_0 perceptually indistinguishable (f16 is published for reference quality), so the extra 1.14 GiB buys code exactness that does not reach the audio. | Yes (`--voice ref.wav --ref-text <transcript> --i-have-rights`; in the server a per-request `voice` naming a WAV in `--voice-dir`, transcript from `ref_text`, else `<voice>.txt`, else auto-transcribed) | ~2.2 GB Q4_K + ~60 MB codec via `-m auto` |
+| **`bt2-tts`** | MediaTek Breeze-TTS-2 (BreezeBlue): T5Gemma2 text encoder + Sesame-style backbone/depth AR decoder over qwen3-tts-tokenizer-12hz codec codes (16 codebooks @ 12 Hz) → 24 kHz. Plain TTS, Voice Clone (reference clip + its transcript), Voice Design (`--tts-instruct "<style prose>"`) and Voice Direction (both together). `--tts-cfg-scale` is upstream's `--cfg-scale`: unset or 1 runs the instruction prompt alone, 4 is upstream's suggestion to strengthen instruction-following and doubles the decode cost. **NON-COMMERCIAL use only** — BreezeBlue Research and Non-Commercial License v1.1; quantization is a Derivative Model under §1.3, so the GGUFs inherit the terms. Default q4_k: an A/B against q8_0 and f16 found q4_k and q8_0 perceptually indistinguishable (f16 is published for reference quality), so the extra 1.14 GiB buys code exactness that does not reach the audio. Text is read as written, as upstream does (no number or abbreviation expansion): write a French `M.` as `Monsieur` (#609: misread in 34 of 70 instances, 1 of 39 when written out), write an elided year such as `17—` the way it should be spoken (the model invents the missing digits in most runs), and keep text that must be read out of `[brackets]`, which the model tends to skip. | Yes (`--voice ref.wav --ref-text <transcript> --i-have-rights`; in the server a per-request `voice` naming a WAV in `--voice-dir`, transcript from `ref_text`, else `<voice>.txt`, else auto-transcribed) | ~2.2 GB Q4_K + ~60 MB codec via `-m auto` |
 | **`confucius4-tts`** | NetEase Youdao Confucius4-TTS: GPT-2 T2S (24L/1280d, beam-sample num_beams=3, LlamaTokenizer vocab baked) + flow-matching DiT+WaveNet S2A (25-step Euler CFG 0.7, native w2v-BERT + CAMPPlus style/reference-mel conditioning) + BigVGAN vocoder → 22.05 kHz. Zero-shot voice cloning; 14 languages via Chinese `LANGUAGE_TOKEN_MAP` prompts (`-l <lang>`). Apache-2.0. **Zero-shot only: without `--voice` conditioning the output is unintelligible by design.** | Yes (`--voice ref.wav --i-have-rights`) | ~376 MB Q4_K T2S + ~135 MB S2A + ~214 MB BigVGAN + w2v companion via `-m auto` |
 | **`mini-omni2`** | gpt-omni/mini-omni2: Whisper-small encoder + Qwen2-0.5B LLM with 8-stream architecture + SNAC 24 kHz decoder → 24 kHz. Also does ASR and speech-to-speech. MIT license. Requires `--codec-model snac-24khz.gguf` companion. | No | ~1.0 GB Q4_K + ~80 MB SNAC companion |
 | **`voxtral-tts`** | Mistral Voxtral-4B-TTS-2603: Ministral-3B AR backbone (26L GQA, NORMAL/adjacent-pair RoPE) + 3L bidirectional flow-matching acoustic transformer (8-step Euler ODE + CFG α=1.2, no positional encoding) + Voxtral codec decoder (ALiBi sliding-window attention + reflect-causal conv + ConvTranspose upsampling) → 24 kHz. 20 preset voices across 9 languages (en/fr/de/es/it/pt/nl/ar/hi); strong on French technical text. CC-BY-NC-4.0. | No (20 preset voices via `--voice <name>`, e.g. `fr_female`) | ~2.4 GB Q4_K / ~4.3 GB Q8_0 / ~8.2 GB F16 via `-m auto` |
@@ -1128,6 +1129,40 @@ Caveats, because these numbers are easy to over-read:
 - **French nasal vowels lose their tilde on both paths.** U+0303 is genuinely
   absent from zonos's 185 symbols, so this is upstream behaviour, not a
   CrispASR defect.
+
+## ZONOS3-Mini — Zyphra's hybrid GDN/MoE TTS
+
+`--backend zonos3` runs [Zyphra/ZONOS3-Mini](https://huggingface.co/Zyphra/ZONOS3-Mini) (weights Apache-2.0)
+from Zyphra's own GGUFs, with no conversion step. The runtime in `src/zonos3/` is vendored from Zyphra's MIT
+ggml server (`servers/ggml`), and the upstream binary is the diff oracle (`tools/zonos3_diff.py`).
+
+```bash
+H=path/to/ZONOS3-Mini          # hf download Zyphra/ZONOS3-Mini --include "gguf/backbone-ptq.gguf" "gguf/zac-keep2.gguf" "gguf/voices/*"
+crispasr --backend zonos3 -m $H/gguf/backbone-ptq.gguf --codec-model $H/gguf/zac-keep2.gguf \
+    --voice Imogen --voice-dir $H/gguf/voices --tts "Hello there." --tts-output out.wav
+```
+
+- **Voices:** a 192-d speaker embedding (`*.embedding.npy`). `--voice` takes a path or a name matched against
+  `<Name>_*.embedding.npy` under `--voice-dir`, including per-language subfolders. Cloning from a WAV
+  (`spk-encoder.gguf`) or from reference codes (`zac-encoder.gguf`, 3.8 GB) is not wired yet.
+- **Codec:** `--codec-model`, else `$CRISPASR_ZONOS3_CODEC`, else `zac-keep2.gguf` / `zac.gguf` next to the
+  backbone. `zac-keep2` is the about 3x faster decoder; `zac.gguf` is the full multi-resolution head.
+- **Whole text in one pass:** the CLI does not sentence-split for zonos3. This matches upstream
+  `POST /v2/generate`; the budget is 2000 frames (133 s).
+- **Sampling** follows the upstream registry defaults (temperature 0.75, top-k 80, top-p 0.69, repetition
+  penalty 2.4 over 96 frames on 6 codebooks). `--temperature` overrides the temperature, and `--seed` is honoured.
+- **Text normalization:** upstream's Rust NeMo-style normalizer (`zyphra-textnorm`) is not linked, so numbers
+  and abbreviations are read as written by the SuperBPE model.
+
+| env | effect |
+|---|---|
+| `CRISPASR_ZONOS3_CODEC` | codec GGUF path |
+| `CRISPASR_ZONOS3_GREEDY=1` | greedy decode (the diff-harness setting) |
+| `CRISPASR_ZONOS3_CFG=<s>` | speaker CFG scale (default 1 = off, as the upstream CLI) |
+| `CRISPASR_ZONOS3_MAX_FRAMES=<n>` | frame budget (default 2000) |
+| `CRISPASR_ZONOS3_SILENCE_PREFILL=<n>` | codec-silence prefill frames (default 3) |
+| `CRISPASR_ZONOS3_DUMP_DIR=<dir>` | diff harness: write prefill-stage `.npy` + `codes.npy` |
+| `CRISPASR_ZONOS3_DECODE_CODES=<codes.npy>` | diff harness: decode a given code matrix (codec-only diff) |
 
 ## Kokoro — multilingual, smallest
 

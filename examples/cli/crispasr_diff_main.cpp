@@ -45,6 +45,7 @@
 #include "htdemucs.h"
 #include "mel_band_roformer.h"
 #include "mini_bs_roformer.h"
+#include "voice_isolator.h"
 #include "scnet.h"
 #include "btc_chords.h"
 #include "tabcnn.h"
@@ -59,6 +60,7 @@
 #include "higgs_stt.h"
 #include "moss_transcribe_diarize.h"
 #include "qwen3_asr.h"
+#include "core/qwen3_prompt.h"
 #include "nemotron3_diar.h"
 #include "qwen3_tts.h"
 #include "omnivoice.h"
@@ -110,6 +112,7 @@
 #include "meanvc2.h"
 #include "hojo_asr.h"
 #include "moss_transcribe.h"
+#include "jais_asr.h"
 #include "lfm2_audio.h"
 #include "mini_omni2.h"
 #include "kyutai_stt.h"
@@ -1905,6 +1908,12 @@ int main(int argc, char** argv) {
     if (backend_name == "scnet" || backend_name == "scnet-large") {
         return scnet_diff(model_path.c_str(), ref_path.c_str(), audio_path.c_str(), /*verbosity=*/2);
     }
+    if (backend_name == "voice-isolator" || backend_name == "voice_isolator") {
+        // Self-contained: the reference archive carries its own 48 kHz input
+        // (upstream kaiser_best resample of the harness audio); audio_path is unused.
+        (void)audio_path;
+        return voice_isolator_diff(model_path.c_str(), ref_path.c_str(), /*verbosity=*/1);
+    }
     if (backend_name == "mini-bs-roformer" || backend_name == "mini_bs_roformer" ||
         backend_name == "mini-bs-roformer-v2.5") {
         return mini_bs_roformer_diff(model_path.c_str(), ref_path.c_str(), audio_path.c_str(), /*verbosity=*/2);
@@ -3498,14 +3507,10 @@ int main(int argc, char** argv) {
         std::vector<int32_t> own_ids;
         if ((stage_on("ids") || stage_on("logits")) && ref.has("trace_input_ids")) {
             auto ref_ids_f = ref.get_f32("trace_input_ids");
-            std::string text = "<|im_start|>system\n"
-                               "<|im_end|>\n"
-                               "<|im_start|>user\n"
-                               "<|audio_start|>";
-            for (int i = 0; i < N_enc_own; i++)
-                text += "<|audio_pad|>";
-            text += "<|audio_end|><|im_end|>\n"
-                    "<|im_start|>assistant\n";
+            // Same builder as the CLI / C ABI, so a model-specific system
+            // prefix (#602 Rumble control tokens) is part of what is diffed.
+            const std::string text = core_qwen3_prompt::build(
+                N_enc_own, core_qwen3_prompt::with_system_prefix(qwen3_asr_system_prefix(ctx), ""), "", "", "");
             int n_ids = 0;
             int32_t* ids = qwen3_asr_tokenize(ctx, text.c_str(), &n_ids);
             if (ids) {
@@ -5322,7 +5327,8 @@ int main(int argc, char** argv) {
         }
         xasr_free(ctx);
     } else if (backend_name == "gigaam") {
-        // GigaAM-v3: rotary Conformer + CTC or RNN-T head.
+        // GigaAM-v3: rotary Conformer + CTC or RNN-T head; v4 / Multilingual-v2:
+        // Zapformer (GIGAAM_LANGUAGE sets the Multilingual-v2 hint).
         // Reference: tools/reference_backends/gigaam.py (the HF blueprint).
         auto cp = gigaam_context_default_params();
         cp.n_threads = 4;
@@ -5330,6 +5336,11 @@ int main(int argc, char** argv) {
         gigaam_context* ctx = gigaam_init_from_file(model_path.c_str(), cp);
         if (!ctx) {
             fprintf(stderr, "failed to load gigaam model\n");
+            return 4;
+        }
+        // Multilingual-v2: the same hint the reference was dumped with.
+        if (const char* hint = std::getenv("GIGAAM_LANGUAGE"); hint && *hint && gigaam_set_language(ctx, hint) != 0) {
+            gigaam_free(ctx);
             return 4;
         }
 
@@ -8848,6 +8859,78 @@ int main(int argc, char** argv) {
         }
 
         moss_transcribe_free(ctx);
+    } else if (backend_name == "jais-asr") {
+        // #614: mel → encoder → projector → prompt prefill (step-0 logits) →
+        // greedy transcript (raw, decision tag included) vs the PyTorch model.
+        auto cp = jais_asr_context_default_params();
+        cp.n_threads = 4;
+        cp.verbosity = 1;
+        if (const char* g = std::getenv("CRISPASR_DIFF_USE_GPU"); g && g[0] == '1')
+            cp.use_gpu = true;
+        jais_asr_context* ctx = jais_asr_init_from_file(model_path.c_str(), cp);
+        if (!ctx) {
+            fprintf(stderr, "failed to load jais-asr model\n");
+            return 4;
+        }
+        int n_mels = 0, T_mel = 0;
+        float* mel = jais_asr_compute_mel(ctx, samples.data(), (int)samples.size(), &n_mels, &T_mel);
+        if (!mel) {
+            printf("[ERR ] mel_spectrogram         (compute failed)\n");
+            n_fail++;
+        } else {
+            auto rep = ref.compare("mel_spectrogram", mel, (size_t)n_mels * T_mel);
+            print_row("mel_spectrogram", rep, COS_THRESHOLD);
+            record(rep);
+            int T_enc = 0, d_enc = 0;
+            float* enc = jais_asr_run_encoder(ctx, mel, n_mels, T_mel, &T_enc, &d_enc);
+            free(mel);
+            if (!enc) {
+                printf("[ERR ] encoder_output         (encoder failed)\n");
+                n_fail++;
+            } else {
+                auto re = ref.compare("encoder_output", enc, (size_t)T_enc * d_enc);
+                print_row("encoder_output", re, COS_THRESHOLD);
+                record(re);
+                int aT = 0, ad = 0;
+                float* adapted = jais_asr_run_adapter(ctx, enc, T_enc, d_enc, &aT, &ad);
+                free(enc);
+                if (adapted) {
+                    auto ra = ref.compare("adapter_output", adapted, (size_t)aT * ad);
+                    print_row("adapter_output", ra, COS_THRESHOLD);
+                    record(ra);
+                    std::vector<int32_t> ids((size_t)T_enc + 64);
+                    const int n_prompt = jais_asr_build_prompt(ctx, T_enc, ids.data(), (int)ids.size());
+                    float* emb = n_prompt > 0 ? jais_asr_embed_tokens(ctx, ids.data(), n_prompt) : nullptr;
+                    if (emb) {
+                        for (int pos = 0, a = 0; pos < n_prompt && a < T_enc; pos++)
+                            if (ids[pos] == 250062) // <|ifm|audio|>
+                                memcpy(emb + (size_t)pos * ad, adapted + (size_t)(a++) * ad,
+                                       (size_t)ad * sizeof(float));
+                        jais_asr_kv_init(ctx, n_prompt + 16);
+                        int vocab = 0;
+                        float* logits = jais_asr_run_llm_kv(ctx, emb, n_prompt, 0, nullptr, &vocab);
+                        free(emb);
+                        if (logits) {
+                            auto rl = ref.compare("prefill_logits_step0", logits, (size_t)vocab);
+                            print_row("prefill_logits_step0", rl, COS_THRESHOLD);
+                            record(rl);
+                            int am = 0;
+                            for (int i = 1; i < vocab; i++)
+                                if (logits[i] > logits[am])
+                                    am = i;
+                            printf("  C++ first-token argmax = %d ('%s')\n", am,
+                                   jais_asr_token_text(ctx, am) ? jais_asr_token_text(ctx, am) : "?");
+                            free(logits);
+                        }
+                    }
+                    free(adapted);
+                }
+            }
+        }
+        char* text = jais_asr_transcribe(ctx, samples.data(), (int)samples.size());
+        printf("  C++ raw: %s\n  C++ text: %s\n", jais_asr_last_raw(ctx), text ? text : "(null)");
+        free(text);
+        jais_asr_free(ctx);
     } else if (backend_name == "melotts") {
         // MeloTTS (VITS2): text-driven TTS. The reference archive
         // contains intermediate activations (enc_output, enc_mean,

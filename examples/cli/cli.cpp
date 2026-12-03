@@ -270,6 +270,8 @@ static bool whisper_params_parse_arg_general(int argc, char** argv, int& i, whis
         params.translate = true;
     } else if (arg == "-di" || arg == "--diarize") {
         params.diarize = true;
+    } else if (arg == "--no-speaker-labels") {
+        params.no_speaker_labels = true;
     } else if (arg == "-tdrz" || arg == "--tinydiarize") {
         params.tinydiarize = true;
     } else if (arg == "-sow" || arg == "--split-on-word") {
@@ -697,6 +699,8 @@ static bool whisper_params_parse_arg_streaming_tts(int argc, char** argv, int& i
         params.align_format = ARGV_NEXT;
     } else if (arg == "--align-only") {
         params.align_only = true;
+    } else if (arg == "--ultra-head") {
+        params.ultra_head = ARGV_NEXT;
     } else if (arg == "--align-granularity") {
         params.align_granularity = ARGV_NEXT;
     } else if (arg == "--text-file") {
@@ -1150,6 +1154,10 @@ static void whisper_print_usage(int /*argc*/, char** argv, const whisper_params&
             params.translate ? "true" : "false");
     fprintf(out, "  -di,       --diarize              [%-7s] stereo audio diarization\n",
             params.diarize ? "true" : "false");
+    fprintf(out,
+            "            --no-speaker-labels    [%-7s] diarize, but keep \"(speaker N)\" out of txt/srt/vtt/lrc text "
+            "(JSON keeps it)\n",
+            params.no_speaker_labels ? "true" : "false");
     fprintf(out, "  -tdrz,     --tinydiarize          [%-7s] enable tinydiarize (requires a tdrz model)\n",
             params.tinydiarize ? "true" : "false");
     fprintf(out, "  -nf,       --no-fallback          [%-7s] do not use temperature fallback while decoding\n",
@@ -1578,6 +1586,7 @@ static void whisper_print_usage(int /*argc*/, char** argv, const whisper_params&
             "                                                 --text-file - reads from stdin (auto-detects format);\n"
             "                                                 .json accepts CrispASR --output-json transcription\n"
             "                                                 -m/--backend, --vad, --max-len are unused here\n"
+            "             --ultra-head FNAME        optional Ultra local-head GGUF for --align-only\n"
             "             --align-granularity G     [auto   ] align-only output units: auto|word|segment\n"
             "                                                 (segment = re-timed input cues/segments;\n"
             "                                                 auto = segment for .srt/.json, word otherwise)\n");
@@ -1841,6 +1850,8 @@ static void whisper_print_segment_callback(struct whisper_context* ctx, struct w
         if (params.diarize && pcmf32s.size() == 2) {
             speaker = estimate_diarization_speaker(pcmf32s, t0, t1);
         }
+        if (params.no_speaker_labels)
+            speaker.clear();
 
         if (params.print_colors) {
             for (int j = 0; j < whisper_full_n_tokens(ctx, i); ++j) {
@@ -1956,6 +1967,8 @@ static void output_txt(const std::vector<crispasr_segment>& segs, std::ofstream&
             const int64_t t1 = segs[i].t1;
             speaker = estimate_diarization_speaker(pcmf32s, t0, t1);
         }
+        if (params.no_speaker_labels)
+            speaker.clear();
 
         fout << speaker << text << "\n";
     }
@@ -2009,6 +2022,8 @@ static void output_srt(const std::vector<crispasr_segment>& segs, std::ofstream&
         if (speaker.empty() && params.diarize && pcmf32s.size() == 2) {
             speaker = estimate_diarization_speaker(pcmf32s, t0, t1);
         }
+        if (params.no_speaker_labels)
+            speaker.clear();
 
         fout << i + 1 + params.offset_n << "\n";
         fout << to_timestamp(t0, true) << " --> " << to_timestamp(t1, true) << "\n";
@@ -2579,6 +2594,11 @@ int main(int argc, char** argv) {
         whisper_print_usage(argc, argv, params, stderr);
         return 1;
     }
+    crispasr_output_set_speaker_labels(!params.no_speaker_labels);
+    if (!params.ultra_head.empty() && !params.align_only) {
+        fprintf(stderr, "crispasr: --ultra-head requires --align-only\n");
+        return 1;
+    }
 
     // Argument validation belongs before dispatch. This check used to sit after
     // every crispasr_run_backend() early return, so it only ever ran on the
@@ -2660,6 +2680,9 @@ int main(int argc, char** argv) {
     if (params.use_gpu) {
         if (params.gpu_backend != "cpu") {
             ggml_backend_load_all();
+            // #606: say why a shipped GPU plugin did not load instead of
+            // silently running on the CPU.
+            crispasr_report_unloaded_gpu_plugins(stderr, /*compact=*/true);
         }
         // Issue #214 — propagate --gpu-backend preference so every
         // backend's init picks the right GPU device instead of the
@@ -3180,7 +3203,7 @@ int main(int argc, char** argv) {
             wparams.suppress_nst = params.suppress_nst;
 
             // Resolve `--vad` without `--vad-model` to the canonical
-            // ggml-silero-v6.2.0.bin in the cache, downloading on first
+            // ggml-silero-v6.3.0.bin in the cache, downloading on first
             // use — matches the auto-cache UX of every non-whisper
             // backend (#33). Path must outlive whisper_full(); kept on
             // this stack frame.

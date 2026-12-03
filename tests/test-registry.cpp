@@ -27,6 +27,16 @@ TEST_CASE("registry: lookup unknown backend returns false", "[unit][registry]") 
     REQUIRE_FALSE(found);
 }
 
+TEST_CASE("registry: Qwen3 Ultra aligner resolves the pinned F16 and keeps the aligner filename", "[unit][registry]") {
+    CrispasrRegistryEntry entry;
+    REQUIRE(crispasr_registry_lookup("qwen3-forced-aligner-ultra", entry));
+    REQUIRE(entry.filename == "qwen3-forced-aligner-ultra-f16.gguf");
+    REQUIRE(entry.url == "https://huggingface.co/cstr/qwen3-forced-aligner-ultra-GGUF/resolve/"
+                         "992f8360e1e99cc5dae6bb162c530cd927e14a30/qwen3-forced-aligner-ultra-f16.gguf");
+    // The aligner dispatch keys on "forced-aligner" in the filename.
+    REQUIRE(entry.filename.find("forced-aligner") != std::string::npos);
+}
+
 TEST_CASE("registry: Nemotron defaults only to the pinned qualified F16", "[unit][registry][nemotron]") {
     CrispasrRegistryEntry entry;
     REQUIRE(crispasr_registry_lookup("nemotron", entry));
@@ -110,6 +120,22 @@ TEST_CASE("registry: Phonon-2 selects Q8 and resolves alternate GGUF quants", "[
     REQUIRE(e.filename == "phonon2-q4_k.gguf");
     REQUIRE(crispasr_registry_lookup_by_filename("phonon2-q8_0.gguf", e));
     REQUIRE(e.backend == "phonon2");
+}
+
+TEST_CASE("registry: voice-isolator offline and realtime resolve their own files", "[unit][registry]") {
+    CrispasrRegistryEntry e;
+    REQUIRE(crispasr_registry_lookup("voice-isolator", e));
+    REQUIRE(e.filename == "voice-isolator-q8_0.gguf");
+    REQUIRE(e.license == "Apache-2.0");
+    REQUIRE(crispasr_registry_lookup("voice-isolator", e, "f16"));
+    REQUIRE(e.filename == "voice-isolator-f16.gguf");
+    REQUIRE(crispasr_registry_lookup("voice-isolator", e, "q4_k"));
+    REQUIRE(e.filename == "voice-isolator-q4_k.gguf");
+    REQUIRE(crispasr_registry_lookup("voice-isolator-realtime", e));
+    REQUIRE(e.filename == "voice-isolator-realtime-q8_0.gguf");
+    REQUIRE_FALSE(crispasr_registry_lookup("voice-isolator-realtime", e, "q4_k"));
+    REQUIRE(crispasr_registry_lookup_by_filename("voice-isolator-realtime-f16.gguf", e));
+    REQUIRE(e.backend == "voice-isolator-realtime");
 }
 
 TEST_CASE("registry: mini-bs-roformer defaults to Q8_0 and resolves qualified quants", "[unit][registry]") {
@@ -684,8 +710,9 @@ TEST_CASE("registry: fill with preferred quant does not crash on any entry (#152
         crispasr_registry_get_at(i, e);
         CrispasrRegistryEntry eq;
         const bool found = crispasr_registry_lookup(e.backend, eq, "q4_k");
-        if (e.backend == "nemotron") {
-            // Only F16 is qualified; manufacturing a Q4 download is rejected.
+        if (e.backend == "nemotron" || e.backend == "voice-isolator-realtime") {
+            // Only F16 (nemotron) / F16+Q8_0 (realtime voice isolator) are
+            // qualified; manufacturing a Q4 download is rejected.
             REQUIRE_FALSE(found);
             continue;
         }
@@ -832,6 +859,44 @@ TEST_CASE("registry: voxcpm2-tts has entry", "[unit][registry]") {
 TEST_CASE("registry: moss-audio has entry", "[unit][registry]") {
     CrispasrRegistryEntry e;
     REQUIRE(crispasr_registry_lookup("moss-audio", e));
+}
+
+TEST_CASE("registry: gigaam-v4 has a pinned entry; gigaam stays v3", "[unit][registry]") {
+    CrispasrRegistryEntry e;
+    REQUIRE(crispasr_registry_lookup("gigaam-v4", e));
+    REQUIRE(e.filename == "gigaam-v4-e2e-rnnt-q8_0.gguf");
+    REQUIRE(e.url.find("/resolve/e871032515f71694ac45ee2cc9e1790ec58a718f/") != std::string::npos);
+    REQUIRE(crispasr_registry_lookup("gigaam", e));
+    REQUIRE(e.filename == "gigaam-v3-e2e-rnnt-q8_0.gguf");
+}
+
+TEST_CASE("registry: gigaam-multilingual-v2 has a pinned entry under both names", "[unit][registry]") {
+    for (const char* name : {"gigaam-multilingual-v2", "gigaam-mlv2"}) {
+        CrispasrRegistryEntry e;
+        REQUIRE(crispasr_registry_lookup(name, e));
+        REQUIRE(e.filename == "gigaam-multilingual-v2-e2e-rnnt-q8_0.gguf");
+        REQUIRE(e.url.find("/resolve/16115dad78d959ab725350a294f58dd20fb3eaa1/") != std::string::npos);
+    }
+    CrispasrRegistryEntry e;
+    REQUIRE(crispasr_registry_lookup("gigaam", e));
+    REQUIRE(e.filename == "gigaam-v3-e2e-rnnt-q8_0.gguf");
+}
+
+TEST_CASE("registry: parakeet-redux defaults to the pinned lossless Q2_0", "[unit][registry]") {
+    CrispasrRegistryEntry e;
+    REQUIRE(crispasr_registry_lookup("parakeet-redux", e));
+    REQUIRE(e.filename == "parakeet-redux-q2_0.gguf");
+    REQUIRE(e.url.find("/resolve/da54375705b594a5b8bedc0d36b75f068bd66e12/") != std::string::npos);
+    // An explicit quant still finds the published Q4_K / Q8_0 siblings.
+    REQUIRE(crispasr_registry_lookup("parakeet-redux", e, "q4_k"));
+    REQUIRE(e.filename == "parakeet-redux-q4_k.gguf");
+}
+
+TEST_CASE("registry: jais-asr has a pinned Q4_K entry", "[unit][registry]") {
+    CrispasrRegistryEntry e;
+    REQUIRE(crispasr_registry_lookup("jais-asr", e));
+    REQUIRE(e.filename == "jais-asr-q4_k.gguf");
+    REQUIRE(e.url.find("/resolve/94219ce6fdadbfead058824730a727d89c15dd25/") != std::string::npos);
 }
 
 TEST_CASE("registry: moss-transcribe has entry", "[unit][registry]") {

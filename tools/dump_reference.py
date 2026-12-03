@@ -92,6 +92,7 @@ import numpy as np
 #   1. tools/reference_backends/<name>.py  with dump() + DEFAULT_STAGES
 #   2. one line here.
 REGISTERED_BACKENDS: Dict[str, str] = {
+    "reuse": "reference_backends.reuse",
     "openvoice2": "reference_backends.openvoice2",
     "dia": "reference_backends.dia_tts_reference",
     "index-echo": "reference_backends.index_echo",
@@ -120,6 +121,7 @@ REGISTERED_BACKENDS: Dict[str, str] = {
     "moss-tts":   "reference_backends.moss_tts",
     "qwen3":      "reference_backends.qwen3",
     "raon-speech": "reference_backends.raon_speech",  # #455 Raon-Speech-9B STT
+    "rumble2":    "reference_backends.rumble2",  # #602 Reson8/Rumble-2-Flash (HF qwen3_asr)
     "nemotron3-diar": "reference_backends.nemotron3_diar",  # #466 Nemotron-3-Diarization
     # X-ASR (#436): icefall streaming Zipformer2 transducer, driven chunk by chunk
     # like sherpa-onnx. Needs XASR_ICEFALL_DIR (icefall zipformer/ sources).
@@ -333,6 +335,9 @@ REGISTERED_BACKENDS: Dict[str, str] = {
     # Qwen3-1.7B LM. Ships modeling+processing code (no GitHub clone needed).
     # model_dir = OpenMOSS-Team/MOSS-Transcribe-preview-2B HF id or local dir.
     "moss-transcribe": "reference_backends.moss_transcribe",
+    # Jais-ASR (#614): Qwen3-Omni audio tower + projector + K2-Horizon LM, via
+    # the checkpoint's own trust_remote_code processor / generate().
+    "jais-asr": "reference_backends.jais_asr",
     # Hojo-ASR-Multi-V1: Qwen3-Omni audio tower + 2-block WeNet Conformer
     # adapter + Qwen3-4B LM. Drives the upstream `hojo-asr` PyPI package
     # (pip install hojo-asr) rather than re-implementing the forward pass.
@@ -399,6 +404,7 @@ REGISTERED_BACKENDS: Dict[str, str] = {
     "mel-band-roformer": "reference_backends.mel_band_roformer",
     # HiDolen V2.5 shared-decoder four-stem model; use its pinned original blueprint.
     "mini-bs-roformer": "reference_backends.mini_bs_roformer",
+    "voice-isolator": "reference_backends.voice_isolator",
     # MioCodec v2 (§249): neural audio codec. model_dir = HF repo ID
     # ("Aratako/MioCodec-25Hz-44.1kHz-v2") or local snapshot dir.
     # Audio arg = mono WAV at 44100 Hz. Captures decode path intermediates

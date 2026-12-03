@@ -87,6 +87,7 @@ add_executable(${TARGET}
     crispasr_backend_beat_this.cpp
     crispasr_backend_mel_band_roformer.cpp
     crispasr_backend_mini_bs_roformer.cpp
+    crispasr_backend_voice_isolator.cpp
     crispasr_backend_scnet.cpp
     crispasr_backend_kyutai_stt.cpp
     crispasr_backend_firered_asr.cpp
@@ -97,6 +98,7 @@ add_executable(${TARGET}
     crispasr_backend_mimo_asr.cpp
     crispasr_backend_ark_asr.cpp
     crispasr_backend_miotts.cpp
+    crispasr_backend_zonos3.cpp
     crispasr_backend_arktts.cpp
     crispasr_backend_bt2_tts.cpp
     crispasr_backend_piano_transcription.cpp
@@ -109,6 +111,7 @@ add_executable(${TARGET}
     crispasr_backend_moss_tts_local.cpp
     crispasr_backend_hojo_asr.cpp
     crispasr_backend_moss_transcribe.cpp
+    crispasr_backend_jais_asr.cpp
     crispasr_backend_moss_transcribe_diarize.cpp
     crispasr_backend_funasr.cpp
     crispasr_backend_paraformer.cpp
@@ -282,6 +285,7 @@ target_link_libraries(crispasr-diff PRIVATE
     hojo_asr
     moss_transcribe
     moss_transcribe_diarize
+    jais_asr
     voxcpm2_tts
     funasr
     paraformer
@@ -296,6 +300,7 @@ target_link_libraries(crispasr-diff PRIVATE
     fireredtts3
     confucius4-tts
     miotts
+    zonos3_tts
     miocodec
     arktts
     meanvc2
@@ -357,6 +362,19 @@ target_link_libraries(mimo-tokenizer-smoke PRIVATE
     common
     crispasr-lib
     mimo_tokenizer
+    ${FFMPEG_LIBRARIES}
+    ${CMAKE_THREAD_LIBS_INIT}
+)
+
+# crispasr-model-probe — JSON dump of non-text model outputs (titanet speaker
+# embedding, MiMo tokenizer RVQ codes) for tests/regression/run_one.py `probe`.
+# ---------------------------------------------------------------------------
+add_executable(crispasr-model-probe crispasr_model_probe.cpp)
+target_link_libraries(crispasr-model-probe PRIVATE
+    common
+    crispasr-lib
+    mimo_tokenizer
+    titanet
     ${FFMPEG_LIBRARIES}
     ${CMAKE_THREAD_LIBS_INIT}
 )
@@ -438,7 +456,9 @@ target_link_libraries(${TARGET} PRIVATE
     hojo_asr
     moss_transcribe
     moss_transcribe_diarize
+    jais_asr
     miotts
+    zonos3_tts
     arktts
     meanvc2
     breeze_tts_2

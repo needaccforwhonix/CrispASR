@@ -271,7 +271,8 @@ constructed, and its own capability bit (used for detection and help text,
 never for routing). `docs/source-separation-surface.md` settled this design;
 everything below follows it.
 
-- **Source separation** (`htdemucs`, `mel-band-roformer`, `mini-bs-roformer`) — one mixed input
+- **Source separation** (`htdemucs`, `mel-band-roformer`, `mini-bs-roformer`, `scnet`,
+  `voice-isolator`) — one mixed input
   → N named stems of the *user's own* audio. `CAP_SEPARATE` (bit 22),
   `--separate`, `src/core/separation_io.h`, `crispasr_separate_cli.{h,cpp}`.
   Output is one WAV per stem at the model's native rate, with **no
@@ -987,6 +988,43 @@ As in `generate()`, `<|audio_output_pad|>` is masked every step and
 `<|im_end|>` on the first step. The model has no language control; `-l` and
 `--translate` are ignored with a warning.
 
+### rumble-2-flash
+
+Reson8/Rumble-2-Flash (Apache-2.0, #602) is a 0.5B **Qwen3-ASR fine-tune** in
+the native transformers layout (`Qwen3ASRForConditionalGeneration`). It runs
+on the qwen3-asr runtime: the audio tower (18 layers, d = 896) and projector
+are Qwen3-ASR-0.6B's. Transformers and vLLM always split encoder attention
+into 8 s `n_window_infer` windows (104 frames). The model was trained that
+way, so its GGUF sets `qwen3asr.audio.attn_window_mode = 1` (crisp_audio's
+block-diagonal mask). Without it, every clip longer than 8 s drifts from
+encoder block 0 on (jfk: `ln_post` cos_min 0.10). The Qwen release GGUFs
+keep full attention. The
+LLM is Qwen3 with **14** layers (d = 1024, GQA 16/8, tied `lm_head`).
+
+Two things differ from the Qwen release, and neither shows up in the tensor
+shapes:
+
+- **Re-indexed vocabulary.** It has 99 630 tokens, so `<|im_end|>` = 99564,
+  `<|audio_pad|>` = 99595 and so on. The converter takes `eos`/`pad` from the
+  tokenizer instead of Qwen's fixed 151645/151643. The runtime already finds
+  the chat markers by string.
+- **Control tokens in the system turn.** `chat_template.jinja` always opens
+  the system text with `<digits>|<nodigits>`, `<filler>|<nofiller>` and
+  `<verbatim>|<noverbatim>`. The defaults are `<digits><nofiller><verbatim>`.
+  The converter stores them as `qwen3asr.variant = rumble` and
+  `qwen3asr.system_prefix`. The CLI, the C ABI and `crispasr-diff` prepend
+  them through `core_qwen3_prompt::with_system_prefix`.
+  `CRISPASR_QWEN3_SYSTEM_PREFIX` overrides them, for example
+  `<nodigits><filler><noverbatim>`.
+
+`-l` forces the language the way the template's `language` kwarg does: an
+assistant prefill `language <Name><asr_text>`. The model card's
+`apply_transcription_request(language=...)` instead appends the name to the
+system text. The auxiliary CTC head (`ctc/ctc_head.safetensors`, 896 → 99 631
+on `ln_post`) is not converted. Reference dumps:
+`tools/dump_reference.py --backend rumble2`. Validation:
+`tools/ci-heavy/rumble2_validate.py`.
+
 ### moss-transcribe
 
 Dedicated ASR sibling of moss-audio (same author). Uses the **stock
@@ -1097,6 +1135,25 @@ the same runtime. F16 conversion, Q8_0/Q4_K precision policy, exact blueprint
 layouts and numerical/performance qualification are documented in
 [the model guide](mini-bs-roformer.md) and
 [the qualification guide](mini-bs-roformer-validation.md).
+
+### voice-isolator
+
+Inworld Voice Isolator v1 (Apache-2.0, `inworld/voice-isolator`) isolates
+the foreground voice of 48-kHz mono audio; the removed background is
+`input - voice`. GGUF architecture and backend name are both
+`voice-isolator`; the offline (`voice-isolator-v1`) and realtime
+(`voice-isolator-v1-realtime`, causal, trained look-ahead 0/2/4 frames)
+checkpoints share one runtime (`src/voice_isolator.{h,cpp}`).
+
+A band-split dual-path network over the STFT (n_fft 2048, hop 480): 46
+bands become 512-wide tokens; seven blocks alternate time attention
+(split-half RoPE, exclusive self attention) + band attention with
+bidirectional Mamba along time + Mamba across bands (ggml `ssm_conv` /
+`ssm_scan`); per-band heads emit a bounded complex mask and residual added to
+the input spectrum. STFT/iSTFT and the correction stay F32 on the host; each
+block is its own ggml graph so peak memory is one block's activations.
+Offline rendering follows upstream `enhance()` (8 s windows, 2 s linear
+crossfade, last window reaching back). See [the model guide](voice-isolator.md).
 
 ### piano-transcription
 
@@ -1796,8 +1853,108 @@ Russian. An explicit `--punc-model` still applies.
 Env gates: `CRISPASR_GIGAAM_BENCH=1` (per-stage timings),
 `CRISPASR_GIGAAM_DEBUG=1`, `CRISPASR_GIGAAM_FLASH=1` (flash attention in
 the encoder — opt-in until it has its own A/B),
-`CRISPASR_GIGAAM_FORCE_SCALAR=1` (scalar LSTM/joint instead of cblas),
+`CRISPASR_GIGAAM_FORCE_SCALAR=1` (scalar LSTM/joint/CTC kernels instead of
+the SIMD ones or cblas — same bits as SIMD, an A/B switch),
 `CRISPASR_GIGAAM_QUANT_ALL=1` (quantize the heads too).
+
+#### GigaAM-v4 (Zapformer)
+
+ai-sage/GigaAM-v4 — Russian + English ASR on the same runtime. The mel and
+both head kinds are v3's; the encoder is new. A GGUF with
+`gigaam.encoder_type = "zapformer"` takes the Zapformer path (no key = v3
+Conformer). The HF checkpoints carry two heads, `e2e` (punctuation, casing,
+ITN) and `raw` (lowercase, unpunctuated), each with its own tokenizer; the
+converter (`models/convert-gigaam-v4-to-gguf.py`) writes one head per GGUF,
+so decoding, the C ABI and the diff harness are unchanged.
+
+| revision | head | vocabulary | output |
+|---|---|---|---|
+| `rnnt` | `e2e` RNN-T | SentencePiece 1024 | punctuation + casing + ITN |
+| `rnnt` | `raw` RNN-T | SentencePiece 1024 | lowercase, unpunctuated |
+| `ctc` | `e2e` CTC | 145 characters | punctuation + casing |
+| `ctc` | `raw` CTC | 60 characters | lowercase, unpunctuated |
+
+```
+log-mel → causal Conv2d frontend (time = height, mel = width):
+            pad(mel ±1, time 2 left) → Conv2d 1→16 → SiLU
+            → Conv2d 16→32 s2 → SiLU → Conv2d 32→64 s2 → SiLU
+            → ConvNeXt (causal dw 3x3 → 1x1 64→192 → SiLU → 1x1 → +x)
+            → flatten (c·15 + f) → Linear 960→768               (4x, 40 ms)
+        → 3 Zapformer stacks: 4 x 768 (12 heads), 11 x 1024 (16 heads) on
+          frame PAIRS (1536-wide input), 4 x 768 (12 heads)
+        → RmsNorm (no weight: x·scale/sqrt(mean(x²)+eps²))
+        → v3's CTC / RNN-T heads
+```
+
+What differs from the v3 block, from `modeling_gigaam.py`:
+
+- **Stacks with a bypass.** A stack projects its input with an
+  `OrthogonalLinear` (no bias; the weight is used scaled by `in^-0.5 / 0.3`),
+  sums `residual_scales[i]` × every layer output into a bypass, and returns
+  `input + proj^T(bypass)` — the same matrix transposed. The transposed copy
+  is its own tensor (`proj_t.weight`) so the quantizer treats it as any
+  other matrix; the scale is applied at runtime, not baked into the
+  weights. `input_scale`, `residual_scales` and the final norm's `scale` /
+  `eps` are trained scalars read from the checkpoint.
+- **Layer.** `x = x0 + FF1(x0)` (no pre-norm, no ½). Queries and keys come
+  from `RMSNorm(x0)` — the layer INPUT — values and two sigmoid gates from
+  the FF1 output: `v·σ(g_in)` is attended, the result is multiplied by
+  `σ(g_out)`. RoPE is applied to q and k after the projection, with
+  interleaved pairs (`GGML_ROPE_TYPE_NORMAL`, not v3's NEOX), base 10000,
+  positions restarting at 0 on every stack. The outer stacks then run a
+  convolution module (`u, gate = in(x)`; depthwise k=5 over `u` plus the
+  mean of `u` over the chunk times a learned vector; `·σ(gate)`; SiLU;
+  Linear) and FF2; the middle stack has neither. The layer output is
+  `RMSNorm(x0 + 0.25·(x − x0))`.
+- **Odd frame counts.** The middle stack needs an even number of frames, so
+  an odd count gets one zero frame. That frame is not an attention key, is
+  zeroed before the depthwise convolution and the mean (whose denominator is
+  the number of real frames) and before the frame pairing, and is dropped at
+  the end — the encoder output keeps it and the caller reads the first
+  `T_enc` frames.
+
+`gigaam_n_layers()` returns the number of stacks for v4, and
+`gigaam_run_encoder_dump()` captures the frontend output and each stack's
+output, so `crispasr-diff gigaam` compares v4 per stack.
+
+#### GigaAM-Multilingual-v2
+
+ai-sage/GigaAM-Multilingual-v2 — 21 languages (ru en kk ky uz be fr es ba ka
+hy ro tk az tg de it nl pl pt tt), RNN-T `e2e` / `raw` heads (SentencePiece
+4026 / 2026), converted by the same `models/convert-gigaam-v4-to-gguf.py`
+(`--revision rnnt`). It is the v4 encoder grown (stacks 7 x 1024, 12 x 1280
+on frame pairs, 6 x 1024; 64-wide heads; frontend channels 16/64/128; a
+convolution module and FF2 in every stack, kernel 3 in the middle one) with
+three additions, read off `modeling_gigaam.py` of that repo:
+
+- **Shifted Swish.** The config has no `activation`, so the constructor
+  default "swish" applies: `SwishL(x) = silu(0.6395·x − 2.0870) − 0.0210·x +
+  0.2303` in the ConvNeXt block, `SwishR(x) = silu(0.6832·x − 0.3160) −
+  0.0129·x + 0.1332` everywhere else. The GGUF says
+  `gigaam.zap.activation = "swish"`; without the key it is SiLU, so v4 GGUFs
+  are unchanged.
+- **Language input.** A hint becomes a weight vector over 32 slots (slot 0 =
+  `auto`, slot i + 1 = language i): one language gets weight 1, a mixture
+  such as `ru-en` splits it equally. The embedding is that vector times a
+  32 x 128 table, computed on the host per hint. It conditions the encoder
+  twice: **FiLM** after layers 3, 7, 11, 15, 19, 23 (global index across the
+  stacks, before the stack's bypass sum), `x·(1 + γ) + β` with
+  `[γ; β] = W·emb + b`; and **late fusion** after the final RmsNorm,
+  `enc + Linear(ReLU(Linear([enc ; emb])))` (1152 → 2048 → 1024), which is
+  what the heads see. Tensors: `lang.embedding.weight`, `lang.film.<layer>.*`,
+  `lang.fusion.{in,out}.*`, all F32; codes in `gigaam.lang.codes`.
+- **Decoding** emits at most 3 symbols per frame (`max_symbols_per_step`,
+  `gigaam.max_symbols`), against 10 for v3 / v4.
+
+The hint is `-l` in the CLI (`auto` by default, which is the model's own
+slot, so no external language ID runs), the per-call or sticky language of a
+session, or the request's `language` on the server. Parts are
+case-insensitive and `kz` is the checkpoint's alias of `kk`. A part after the
+first that is not a language of the checkpoint but looks like a region
+subtag (two letters or three digits) is dropped — `en-US` means `en`,
+`pt-BR` means `pt`, `es-419` means `es` — where `modeling_gigaam.py` would
+raise; a region that is also a language code (`fr-be`, `ru-kz`) stays a
+mixture, as in the reference. Any other unknown code is an error.
 
 ### paraformer
 
@@ -2337,12 +2494,43 @@ stock parakeet-tdt-0.6b-v3 architecture, published in transformers'
   symmetric Hann 400);
 - it takes the vocabulary from `tokenizer.json`.
 
-**redux** stores its encoder linears as base-3 packed ternary codes: five
-codes per byte, least-significant digit first, with `w = scale · (code − 1)`
-per group. The converter unpacks them exactly, so the GGUF holds ordinary
-F16/Q8_0/Q4_K weights. The reference is transformers' `ParakeetForTDT`
-(`tools/reference_backends/parakeet_hf.py`), with moondream's Photon runtime
-as an independent transcript check.
+**Redux** stores its encoder projections as base-3 packed ternary codes: five codes per byte, least-significant digit first, with `w = scale · (code − 1)` per group. With `--quant q2_0`, the converter preserves those codes and FP16 scales in standard ggml `Q2_0` blocks. A 128-weight source group becomes two 64-weight blocks with the same scale. The remaining tensors use the converter's existing F16/F32 rules.
+
+Use the original [`moondream/parakeet-redux`](https://huggingface.co/moondream/parakeet-redux) checkpoint (repository ID or a local snapshot with `ternary.json`). The converter needs a `gguf-py` build with `Q2_0` support; if your installed version lacks it, install from the following llama.cpp revision:
+
+```sh
+python -m pip install "gguf @ https://github.com/ggml-org/llama.cpp/archive/9b4a75c47316f83f3d14ab8ac1189d9f459b7c26.tar.gz#subdirectory=gguf-py"
+python models/convert-parakeet-to-gguf.py --hf moondream/parakeet-redux --quant q2_0 --output parakeet-redux-q2_0.gguf
+crispasr -m parakeet-redux-q2_0.gguf -f speech.wav
+```
+
+The resulting `parakeet` GGUF uses the normal model loading and inference path. The reference is transformers' `ParakeetForTDT` (`tools/reference_backends/parakeet_hf.py`), with Moondream's Photon runtime as an independent transcript check.
+
+
+### fluid-speech-pro
+
+FluidVoice's `fluid-speech-pro` (CC-BY-4.0, #595) is parakeet-tdt-0.6b-v3
+plus one residual block on the subsampled frames, before the first Conformer
+layer. Upstream (`fluid_speech.py`) registers it as a forward hook on
+`encoder.pre_encode`:
+
+    x + up(gelu(dwconv15(down(LayerNorm(x)))))   # 1024 -> 1024, depthwise K=15
+
+Its transformers weights and its parakeet.cpp GGUF leave this block out.
+We convert from the `.nemo`, which keeps the block as `encoder.fv_insert.*`.
+The parakeet runtime runs the block whenever those tensors are present
+(`parakeet_build_fv_insert`), and its output is what the `pre_encode_output`
+diff stage compares.
+
+The `.nemo` also has an optional rank-32 "clean mode" adapter (`clean_mode.*`).
+It gives edited text without fillers or repeated words. `--clean-mode` folds
+it into the weights like upstream: `W += alpha/rank * B @ A` on 264 encoder
+linears, the decoder input vector goes into the LSTM layer-0 input bias, and
+the joint vector goes into `joint.pred.bias`. This gives a separate GGUF
+(`-m fluid-speech-pro-clean`) that needs no runtime code. The NeMo reference
+(`tools/reference_backends/parakeet.py`) attaches the block, and folds clean
+mode when `CRISPASR_REF_FLUID_CLEAN=1`. CI validation:
+`tools/ci-heavy/fluid_speech_validate.py`.
 
 ### parakeet-ctc-1.1b-ja
 

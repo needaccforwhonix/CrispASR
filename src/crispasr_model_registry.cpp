@@ -84,6 +84,20 @@ constexpr Entry k_registry[] = {
     {"mini-bs-roformer", "mini-bs-roformer-f16.gguf",
      "https://huggingface.co/cstr/mini-bs-roformer-GGUF/resolve/main/mini-bs-roformer-f16.gguf",
      "~88 MB", nullptr, nullptr, nullptr, "MIT", ",f16,q8_0,q4_k,"},
+    // Inworld Voice Isolator v1 (#602) voice isolation (--separate): mono 48 kHz,
+    // stems voice + background. Apache-2.0. Q8_0 is the default (voice SI-SDR
+    // 44 dB vs the upstream F32 output); F16 is reference-precision, Q4_K lite.
+    {"voice-isolator", "voice-isolator-q8_0.gguf", "https://huggingface.co/cstr/inworld-voice-isolator-GGUF/resolve/main/voice-isolator-q8_0.gguf", "~114 MB", nullptr, nullptr,
+     nullptr, "Apache-2.0", ",f16,q8_0,q4_k,"},
+    {"voice-isolator", "voice-isolator-f16.gguf", "https://huggingface.co/cstr/inworld-voice-isolator-GGUF/resolve/main/voice-isolator-f16.gguf", "~129 MB", nullptr, nullptr, nullptr,
+     "Apache-2.0", ",f16,q8_0,q4_k,"},
+    {"voice-isolator", "voice-isolator-q4_k.gguf", "https://huggingface.co/cstr/inworld-voice-isolator-GGUF/resolve/main/voice-isolator-q4_k.gguf", "~90 MB", nullptr, nullptr, nullptr,
+     "Apache-2.0", ",f16,q8_0,q4_k,"},
+    // Realtime (causal, 20 ms look-ahead) checkpoint, same runtime.
+    {"voice-isolator-realtime", "voice-isolator-realtime-q8_0.gguf", "https://huggingface.co/cstr/inworld-voice-isolator-GGUF/resolve/main/voice-isolator-realtime-q8_0.gguf",
+     "~108 MB", nullptr, nullptr, nullptr, "Apache-2.0", ",f16,q8_0,"},
+    {"voice-isolator-realtime", "voice-isolator-realtime-f16.gguf", "https://huggingface.co/cstr/inworld-voice-isolator-GGUF/resolve/main/voice-isolator-realtime-f16.gguf",
+     "~117 MB", nullptr, nullptr, nullptr, "Apache-2.0", ",f16,q8_0,"},
     // Sidon v0.1 (SaruLab) speech restoration (--s2s). w2v-BERT predictor +
     // continuous DAC decoder; MIT. Q8_0 is the best-fidelity practical quant
     // (predictor cos 0.998 vs the upstream F32; ASR round-trip identical). #283.
@@ -97,6 +111,29 @@ constexpr Entry k_registry[] = {
     {"gigaam", "gigaam-v3-e2e-rnnt-q8_0.gguf",
      "https://huggingface.co/cstr/gigaam-v3-GGUF/resolve/main/gigaam-v3-e2e-rnnt-q8_0.gguf", "~249 MB", nullptr,
      nullptr},
+    // GigaAM-v4 (ai-sage/GigaAM-v4, #619): Russian + English Zapformer. e2e RNN-T
+    // Q8_0 matched the PyTorch transcript on JFK and example.wav (CER 0, heavy-cpu
+    // 46648024779); the published bytes equal that run's (sha256 9347ba5a...).
+    {"gigaam-v4", "gigaam-v4-e2e-rnnt-q8_0.gguf",
+     "https://huggingface.co/cstr/gigaam-v4-GGUF/resolve/e871032515f71694ac45ee2cc9e1790ec58a718f/"
+     "gigaam-v4-e2e-rnnt-q8_0.gguf",
+     "~263 MB", nullptr, nullptr},
+    // GigaAM-Multilingual-v2 (ai-sage/GigaAM-Multilingual-v2 rnnt @c21483b5, #621):
+    // 21 languages, language hint via -l. F16 matched the PyTorch transcript on all
+    // 32 gate cases (en/ru/de/kk/ro, explicit hint and auto); Q8_0 on 30/32, max CER
+    // 0.038 (Kaggle v3). Published bytes equal that run's (sha256 a1914fda...).
+    {"gigaam-multilingual-v2", "gigaam-multilingual-v2-e2e-rnnt-q8_0.gguf",
+     "https://huggingface.co/cstr/gigaam-multilingual-v2-GGUF/resolve/16115dad78d959ab725350a294f58dd20fb3eaa1/"
+     "gigaam-multilingual-v2-e2e-rnnt-q8_0.gguf",
+     "~864 MB", nullptr, nullptr},
+    // Jais-ASR (IFM/Jais-ASR @1323995f, #614): Qwen3-Omni audio tower + K2-Horizon
+    // 3.7B LM, Arabic dialects + English. F16 matched the PyTorch transcript on all
+    // gate clips (CER 0) with every stage diff at cos >= 0.9995 (Kaggle v2); the
+    // published Q4_K is byte-identical to that gated run (sha256 dd51254b...).
+    {"jais-asr", "jais-asr-q4_k.gguf",
+     "https://huggingface.co/cstr/jais-asr-GGUF/resolve/94219ce6fdadbfead058824730a727d89c15dd25/"
+     "jais-asr-q4_k.gguf",
+     "~3.2 GB", nullptr, nullptr},
     // #324: speaker embedder for --diarize-method foxnose. NOT an ASR backend —
     // registered so --diarize-embedder auto can fetch it. ⚠ CC-BY-4.0 weights:
     // redistribution requires attribution (see THIRD_PARTY_NOTICES.txt).
@@ -259,11 +296,23 @@ constexpr Entry k_registry[] = {
      nullptr, nullptr,
      "CC-BY-NC-4.0 — NON-COMMERCIAL use only (KRAFTON/Raon-Speech-9B, "
      "https://huggingface.co/KRAFTON/Raon-Speech-9B)"},
+    // rumble-2-flash (#602) — Reson8/Rumble-2-Flash, a 0.5B Qwen3-ASR fine-tune
+    // (audio 18L d=896, LLM 14L d=1024, re-indexed 99 630-token vocab, Reson8
+    // control tokens <digits><nofiller><verbatim> in the system turn via
+    // qwen3asr.system_prefix). 45 languages. Apache-2.0.
+    {"rumble-2-flash", "rumble-2-flash-q4_k.gguf",
+     "https://huggingface.co/cstr/rumble-2-flash-GGUF/resolve/main/rumble-2-flash-q4_k.gguf", "~400 MB", nullptr,
+     nullptr},
     // Qwen3-ASR-1.7B fine-tuned for Japanese anime/galgame speech (Apache-2.0).
     // Same architecture as qwen3-1.7b; uses the standard qwen3 backend.
     {"qwen3-ja-anime", "qwen3-asr-1.7b-ja-anime-q4_k.gguf",
      "https://huggingface.co/cstr/qwen3-asr-1.7b-ja-anime-GGUF/resolve/main/qwen3-asr-1.7b-ja-anime-q4_k.gguf",
      "~1.3 GB", nullptr, nullptr},
+    // Musci-ASR-qwen-1019 (#595): GRPO fine-tune of Qwen3-ASR-1.7B (Apache-2.0),
+    // config/tokenizer/template identical to the base; standard qwen3 backend.
+    {"musci-asr", "musci-asr-qwen-1019-q4_k.gguf",
+     "https://huggingface.co/cstr/musci-asr-qwen-1019-GGUF/resolve/main/musci-asr-qwen-1019-q4_k.gguf", "~1.5 GB",
+     nullptr, nullptr},
     // higgs-audio-v3-stt: Whisper-large-v3 encoder + Qwen3-1.7B decoder (Apache-2.0).
     {"higgs-stt", "higgs-stt-q4_k.gguf",
      "https://huggingface.co/cstr/higgs-audio-v3-stt-GGUF/resolve/main/higgs-stt-q4_k.gguf",
@@ -799,10 +848,26 @@ constexpr Entry k_registry[] = {
     // architecture shipped in transformers' ParakeetForTDT format with a
     // base-3 packed ternary encoder; the converter dequantises it exactly
     // (--hf). Transcripts equal transformers and moondream Photon at F16,
-    // Q8_0 and Q4_K on en + de.
-    {"parakeet-redux", "parakeet-redux-q4_k.gguf",
-     "https://huggingface.co/cstr/parakeet-redux-GGUF/resolve/main/parakeet-redux-q4_k.gguf", "~402 MB", nullptr,
-     nullptr, nullptr, "CC-BY-4.0 (see https://huggingface.co/moondream/parakeet-redux)"},
+    // Q8_0 and Q4_K on en + de. The default is Q2_0 (#624): --quant q2_0 keeps
+    // the ternary codes and scales as stock ggml Q2_0, all 264 encoder matrices
+    // bit-identical to the F16 dequantisation, transcripts identical to F16;
+    // 217 MB instead of 402 MB for Q4_K.
+    {"parakeet-redux", "parakeet-redux-q2_0.gguf",
+     "https://huggingface.co/cstr/parakeet-redux-GGUF/resolve/da54375705b594a5b8bedc0d36b75f068bd66e12/"
+     "parakeet-redux-q2_0.gguf",
+     "~217 MB", nullptr, nullptr, nullptr, "CC-BY-4.0 (see https://huggingface.co/moondream/parakeet-redux)"},
+    // fluid-speech-pro (#595) — FluidVoice-Labs/fluid-speech-pro: parakeet-tdt-0.6b-v3
+    // plus one FrameCleaner block after subsampling (encoder.fv_insert.*, run by
+    // the parakeet runtime when present). Converted from the .nemo; F16/Q8_0
+    // transcripts equal NeMo on en + de/en. Q8_0 is the default (Q4_K drifts on
+    // code-switched speech). -clean folds the upstream clean-mode adapter in at
+    // conversion: edited text without fillers/repetitions.
+    {"fluid-speech-pro", "fluid-speech-pro-q8_0.gguf",
+     "https://huggingface.co/cstr/fluid-speech-pro-GGUF/resolve/main/fluid-speech-pro-q8_0.gguf", "~677 MB", nullptr,
+     nullptr, nullptr, "CC-BY-4.0 (see https://huggingface.co/FluidVoice-Labs/fluid-speech-pro)"},
+    {"fluid-speech-pro-clean", "fluid-speech-pro-clean-q8_0.gguf",
+     "https://huggingface.co/cstr/fluid-speech-pro-GGUF/resolve/main/fluid-speech-pro-clean-q8_0.gguf", "~677 MB",
+     nullptr, nullptr, nullptr, "CC-BY-4.0 (see https://huggingface.co/FluidVoice-Labs/fluid-speech-pro)"},
     // Phonon-2 (#481) — exact five-value/int6 expansion, existing Parakeet TDT
     // runtime. Q8_0 is the fidelity/size default; Q4_K has more text drift.
     {"phonon2", "phonon2-q8_0.gguf",
@@ -1403,6 +1468,13 @@ constexpr Entry k_registry[] = {
     {"qwen3-fa", "qwen3-forced-aligner-0.6b-q4_k.gguf",
      "https://huggingface.co/cstr/qwen3-forced-aligner-0.6b-GGUF/resolve/main/qwen3-forced-aligner-0.6b-q4_k.gguf",
      "~500 MB", nullptr, nullptr},
+    // Qwen3-ForcedAligner-Ultra base (17slever17, Apache-2.0, #579): same
+    // architecture, F16 only. Base model only — the optional local boundary
+    // head is not converted. Matches upstream on JFK; nightly regression entry
+    // qwen3-forced-aligner-ultra-f16.
+    {"qwen3-forced-aligner-ultra", "qwen3-forced-aligner-ultra-f16.gguf",
+     "https://huggingface.co/cstr/qwen3-forced-aligner-ultra-GGUF/resolve/992f8360e1e99cc5dae6bb162c530cd927e14a30/qwen3-forced-aligner-ultra-f16.gguf",
+     "~1.8 GB", nullptr, nullptr},
     // M2M-100 (facebook/m2m100_418M, MIT) — multilingual text-to-text
     // translation. 100 source/target languages via SentencePiece + lang
     // codes prefix. Encoder-decoder transformer with cross-attention
@@ -1992,6 +2064,8 @@ const Entry* find_by_backend(const std::string& backend) {
     // to select the Haas checkpoint rather than Parakeet's default model.
     if (core_backend::is_haas_alias(backend) && backend != "haas")
         return find_by_backend("haas");
+    if (backend == "gigaam-mlv2")
+        return find_by_backend("gigaam-multilingual-v2");
     // Fallback: the CLI passes the raw `--backend` alias (e.g. the short
     // `cosyvoice3` / `voxcpm2`) while the registry keys the canonical
     // `cosyvoice3-tts` / `voxcpm2-tts`. When the exact alias has no entry,
@@ -2049,8 +2123,8 @@ std::string strip_known_quant_suffix(const std::string& filename) {
     const size_t stem_end = filename.size() - dot.size();
     const std::string stem = filename.substr(0, stem_end);
     static const char* k_known_quants[] = {
-        "-q2_k", "-q3_k", "-q4_0", "-q4_1", "-q4_k", "-q4_k_m", "-q5_0",
-        "-q5_1", "-q5_k", "-q6_k", "-q8_0", "-f16",  "-bf16",
+        "-q2_0", "-q2_k", "-q3_k", "-q4_0", "-q4_1", "-q4_k", "-q4_k_m",
+        "-q5_0", "-q5_1", "-q5_k", "-q6_k", "-q8_0", "-f16",  "-bf16",
     };
     for (const char* q : k_known_quants) {
         const std::string suffix = q;
@@ -2073,8 +2147,8 @@ std::string apply_quant_to_filename(const std::string& filename, const std::stri
     const size_t stem_end = filename.size() - dot.size();
     const std::string stem = filename.substr(0, stem_end);
     static const char* k_known_quants[] = {
-        "-q2_k", "-q3_k", "-q4_0", "-q4_1", "-q4_k", "-q4_k_m", "-q5_0",
-        "-q5_1", "-q5_k", "-q6_k", "-q8_0", "-f16",  "-bf16",
+        "-q2_0", "-q2_k", "-q3_k", "-q4_0", "-q4_1", "-q4_k", "-q4_k_m",
+        "-q5_0", "-q5_1", "-q5_k", "-q6_k", "-q8_0", "-f16",  "-bf16",
     };
     for (const char* q : k_known_quants) {
         const std::string suffix = q;

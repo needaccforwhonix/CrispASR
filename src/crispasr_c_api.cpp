@@ -16,6 +16,7 @@
 #include "core/win_compat.h"
 #include "core/arch_backend_map.h" // #335: general.architecture → backend table, SHARED with the CLI
 #include "core/backend_aliases.h"
+#include "core/gap_fill_policy.h" // #605: gap-fill policy, SHARED with the CLI
 #include "core/parakeet_gguf.h"
 #include "core/bpe.h"
 #include "core/utf8.h"
@@ -24,6 +25,7 @@
 #include "core/tts_ref_cache.h"     // #334: reuse the CLI-side reference-transcript cache
 #include "session_autochunk.h"      // fix/session-long-audio: pure auto-chunk applicability decision
 #include "core/asr_sensitivity.h"   // §W7 sensitivity presets
+#include "core/gpu_layers.h"        // core_gpu_layers::Scope (#610)
 #include "core/ngram_loop_fix.h"
 #include "core/asr_time_order.h"
 #include "core/segment_hygiene.h" // §W2/§W5/§W6 opt-in segment cleanup    // fix/session-long-audio: collapse decode loops in merged chunks (issue #218)
@@ -211,6 +213,10 @@
 #include "miotts.h"
 #define CA_HAVE_MIOTTS 1
 #endif
+#if __has_include("zonos3_tts.h")
+#include "zonos3_tts.h"
+#define CA_HAVE_ZONOS3 1
+#endif
 #if __has_include("arktts.h")
 #include "arktts.h"
 #define CA_HAVE_ARKTTS 1
@@ -383,6 +389,10 @@
 #include "moss_transcribe.h"
 #define CA_HAVE_MOSS_TRANSCRIBE 1
 #endif
+#if __has_include("jais_asr.h")
+#include "jais_asr.h"
+#define CA_HAVE_JAIS_ASR 1
+#endif
 #if __has_include("moss_transcribe_diarize.h")
 #include "moss_transcribe_diarize.h"
 #include "core/moss_diarize_segments.h"
@@ -403,6 +413,10 @@
 #if __has_include("mini_bs_roformer.h")
 #include "mini_bs_roformer.h"
 #define CA_HAVE_MINI_BS_ROFORMER 1
+#endif
+#if __has_include("voice_isolator.h")
+#include "voice_isolator.h"
+#define CA_HAVE_VOICE_ISOLATOR 1
 #endif
 #if __has_include("htdemucs.h")
 #include "htdemucs.h"
@@ -1692,6 +1706,12 @@ CA_EXPORT int crispasr_detect_backends_from_gguf(const char* path, char* out, in
         gguf_free(gctx);
         return -3;
     }
+    // GGUF getters assert on a mismatched type; malformed model metadata
+    // must return an error rather than abort the process hosting the C ABI.
+    if (gguf_get_kv_type(gctx, key_id) != GGUF_TYPE_STRING) {
+        gguf_free(gctx);
+        return -4;
+    }
     const char* arch = gguf_get_val_str(gctx, key_id);
     if (!arch) {
         gguf_free(gctx);
@@ -1733,6 +1753,12 @@ CA_EXPORT int crispasr_detect_backend_from_gguf(const char* path, char* out_name
         gguf_free(gctx);
         return -3;
     }
+    // GGUF getters assert on a mismatched type; malformed model metadata
+    // must return an error rather than abort the process hosting the C ABI.
+    if (gguf_get_kv_type(gctx, key_id) != GGUF_TYPE_STRING) {
+        gguf_free(gctx);
+        return -4;
+    }
     const char* arch = gguf_get_val_str(gctx, key_id);
     if (!arch) {
         gguf_free(gctx);
@@ -1755,10 +1781,14 @@ CA_EXPORT int crispasr_detect_backend_from_gguf(const char* path, char* out_name
     if (std::strcmp(backend, "parakeet") == 0 && core_parakeet_gguf::compatible_ctc(gctx))
         backend = "fastconformer-ctc";
 
-    std::strncpy(out_name, backend, out_cap - 1);
-    out_name[out_cap - 1] = '\0';
+    const size_t backend_size = std::strlen(backend);
+    if (backend_size + 1 > (size_t)out_cap) {
+        gguf_free(gctx);
+        return -5;
+    }
+    std::memcpy(out_name, backend, backend_size + 1);
     gguf_free(gctx);
-    return (int)std::strlen(out_name);
+    return (int)backend_size;
 }
 
 // =========================================================================
@@ -1946,6 +1976,7 @@ struct crispasr_session {
     crispasr_voice::SpeakerIdentity voice_pack_identity = crispasr_voice::SpeakerIdentity::Unknown;
     crispasr_voice::SpeakerIdentity speaker_identity_override = crispasr_voice::SpeakerIdentity::Unknown;
     std::string voice_path;
+    std::filesystem::path last_voice_samples_tmp_wav;
     // Cached disclosure PCM. The disclaimer is a fixed sentence in the session's
     // neutral voice, so it is identical for every clip — but the documented
     // recipe (fetch -> set_voice -> synthesize -> prepend) is per-clip, which
@@ -2271,6 +2302,9 @@ struct crispasr_session {
 #endif
 #ifdef CA_HAVE_MIOTTS
     miotts_context* miotts_ctx = nullptr;
+#ifdef CA_HAVE_ZONOS3
+    zonos3_tts_context* zonos3_ctx = nullptr;
+#endif
 #endif
 #ifdef CA_HAVE_ARKTTS
     arktts_context* arktts_ctx = nullptr;
@@ -2338,6 +2372,14 @@ struct crispasr_session {
 #ifdef CA_HAVE_MINI_BS_ROFORMER
     mini_bs_roformer_context* mini_bsr_ctx = nullptr;
     mini_bs_roformer_result* mini_bsr_last_result = nullptr;
+#endif
+#ifdef CA_HAVE_VOICE_ISOLATOR
+    // #602: the model is mono; the session separation contract (and every
+    // binding) reads interleaved stereo stems, so the two mono outputs are
+    // duplicated to L=R here.
+    voice_isolator_context* vi_ctx = nullptr;
+    std::vector<std::vector<float>> vi_stems;
+    int vi_n_samples = 0;
 #endif
 #ifdef CA_HAVE_HTDEMUCS
     htdemucs_context* htdemucs_ctx = nullptr;
@@ -2553,6 +2595,9 @@ struct crispasr_session {
 #endif
 #ifdef CA_HAVE_MOSS_TRANSCRIBE
     moss_transcribe_context* moss_transcribe_ctx = nullptr;
+#ifdef CA_HAVE_JAIS_ASR
+    jais_asr_context* jais_asr_ctx = nullptr;
+#endif
 #endif
 #ifdef CA_HAVE_MOSS_DIARIZE
     moss_diarize_context* moss_diarize_ctx = nullptr;
@@ -3361,6 +3406,20 @@ CA_EXPORT crispasr_session* crispasr_session_open_explicit(const char* model_pat
         return s;
     }
 #endif
+#ifdef CA_HAVE_ZONOS3
+    if (s->backend == "zonos3" || s->backend == "zonos3-mini") {
+        zonos3_tts_context_params p = zonos3_tts_context_default_params();
+        p.n_threads = s->n_threads;
+        p.verbosity = g_open_verbosity_tls;
+        p.use_gpu = s->use_gpu;
+        s->zonos3_ctx = zonos3_tts_init_from_file(model_path, p);
+        if (!s->zonos3_ctx) {
+            delete s;
+            return nullptr;
+        }
+        return s;
+    }
+#endif
 #ifdef CA_HAVE_ARKTTS
     if (s->backend == "arktts" || s->backend == "audio8-tts" || s->backend == "ark-tts") {
         arktts_context_params p = arktts_context_default_params();
@@ -3554,6 +3613,21 @@ CA_EXPORT crispasr_session* crispasr_session_open_explicit(const char* model_pat
         return s;
     }
 #endif
+#ifdef CA_HAVE_VOICE_ISOLATOR
+    if (s->backend == "voice-isolator" || s->backend == "voice_isolator") {
+        s->backend = "voice-isolator";
+        auto vp = voice_isolator_default_params();
+        vp.n_threads = s->n_threads;
+        vp.use_gpu = g_open_use_gpu_tls;
+        vp.gpu_device = crispasr_gpu_device_pref_storage();
+        s->vi_ctx = voice_isolator_init_from_file(model_path, vp);
+        if (!s->vi_ctx) {
+            delete s;
+            return nullptr;
+        }
+        return s;
+    }
+#endif
 #ifdef CA_HAVE_HTDEMUCS
     if (s->backend == "htdemucs" || s->backend == "demucs") {
         htdemucs_params hp = htdemucs_default_params();
@@ -3700,10 +3774,10 @@ CA_EXPORT crispasr_session* crispasr_session_open_explicit(const char* model_pat
                 std::string dir = model_path;
                 const size_t cut = dir.find_last_of("/\\");
                 dir = cut == std::string::npos ? std::string(".") : dir.substr(0, cut);
-                const std::string near = dir + "/ggml-silero-v6.2.0.bin";
-                if (FILE* f = std::fopen(near.c_str(), "rb")) {
+                const std::string adjacent_vad = dir + "/ggml-silero-v6.2.0.bin";
+                if (FILE* f = std::fopen(adjacent_vad.c_str(), "rb")) {
                     std::fclose(f);
-                    vp = near;
+                    vp = adjacent_vad;
                 } else {
                     vp = crispasr_managed_download("ggml-silero-v6.2.0.bin",
                                                    "https://huggingface.co/ggml-org/whisper-vad/resolve/"
@@ -4638,6 +4712,21 @@ CA_EXPORT crispasr_session* crispasr_session_open_explicit(const char* model_pat
         return s;
     }
 #endif
+#ifdef CA_HAVE_JAIS_ASR
+    if (s->backend == "jais-asr" || s->backend == "jais_asr" || s->backend == "jais") {
+        s->backend = "jais-asr";
+        jais_asr_context_params p = jais_asr_context_default_params();
+        p.n_threads = s->n_threads;
+        p.verbosity = g_open_verbosity_tls;
+        p.use_gpu = g_open_use_gpu_tls;
+        s->jais_asr_ctx = jais_asr_init_from_file(model_path, p);
+        if (!s->jais_asr_ctx) {
+            delete s;
+            return nullptr;
+        }
+        return s;
+    }
+#endif
 #ifdef CA_HAVE_MOSS_DIARIZE
     if (s->backend == "moss-diarize" || s->backend == "moss_diarize" || s->backend == "moss-transcribe-diarize" ||
         s->backend == "moss_transcribe_diarize") {
@@ -4760,6 +4849,9 @@ CA_EXPORT crispasr_session* crispasr_session_open_with_params(const char* model_
     g_open_verbosity_tls = verbosity;
     g_open_flash_attn_tls = flash_attn;
     g_open_n_gpu_layers_tls = n_gpu_layers;
+    // The layer-offload backends resolve their GPU layer count through
+    // core_gpu_layers during the model load (#610).
+    core_gpu_layers::Scope gpu_layers_scope(n_gpu_layers);
 
     crispasr_session* s = nullptr;
     if (backend_name && backend_name[0] != '\0') {
@@ -5083,6 +5175,10 @@ CA_EXPORT int crispasr_session_output_sample_rate(crispasr_session* s) {
     if (s->miotts_ctx)
         return miotts_get_sample_rate(s->miotts_ctx);
 #endif
+#ifdef CA_HAVE_ZONOS3
+    if (s->zonos3_ctx)
+        return zonos3_tts_get_sample_rate(s->zonos3_ctx);
+#endif
 #ifdef CA_HAVE_ARKTTS
     if (s->arktts_ctx)
         return arktts_get_sample_rate(s->arktts_ctx);
@@ -5270,6 +5366,9 @@ CA_EXPORT int crispasr_session_available_backends(char* out_csv, int out_cap) {
 #ifdef CA_HAVE_MIOTTS
     list += ",miotts";
 #endif
+#ifdef CA_HAVE_ZONOS3
+    list += ",zonos3";
+#endif
 #ifdef CA_HAVE_ARKTTS
     list += ",arktts";
 #endif
@@ -5317,6 +5416,9 @@ CA_EXPORT int crispasr_session_available_backends(char* out_csv, int out_cap) {
 #endif
 #ifdef CA_HAVE_MINI_BS_ROFORMER
     list += ",mini-bs-roformer";
+#endif
+#ifdef CA_HAVE_VOICE_ISOLATOR
+    list += ",voice-isolator";
 #endif
 #ifdef CA_HAVE_CREPE
     list += ",crepe";
@@ -5462,6 +5564,9 @@ CA_EXPORT int crispasr_session_available_backends(char* out_csv, int out_cap) {
 #endif
 #ifdef CA_HAVE_MOSS_TRANSCRIBE
     list += ",moss-transcribe";
+#endif
+#ifdef CA_HAVE_JAIS_ASR
+    list += ",jais-asr";
 #endif
 #ifdef CA_HAVE_MOSS_DIARIZE
     list += ",moss-diarize";
@@ -5977,8 +6082,15 @@ static const char* session_sole_language(const std::string& backend, const std::
             return nullptr;
         return "en";
     }
+#ifdef CA_HAVE_GIGAAM
+    // v3 / v4 are Russian-first without a language input; Multilingual-v2
+    // (language codes in the GGUF) takes a hint, checked per call.
+    if (backend == "gigaam")
+        return gigaam_check_language_file(model_path.c_str(), "auto") >= 0 ? nullptr : "ru";
+#else
     if (backend == "gigaam")
         return "ru";
+#endif
     // Upstream card: English-only preview; zh/de audio yields rough English
     // translations at rc 0 without this (verified 2026-09-02). The diarize
     // sibling is a different checkpoint and is deliberately NOT listed here.
@@ -6625,7 +6737,9 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
         // Keep JA on the established slice/gap-fill path until that path is
         // deliberately hoisted too; routing JA through the generic streamed
         // branch loses the interior-content guarantee from issue #89.
-        if (_unified && !is_ja) {
+        // Issue #605: Haas-ja takes its upstream long-form recipe, which lives
+        // in the shared orchestrator, not the parakeet-ja slice path below.
+        if (_unified && (!is_ja || parakeet_uses_haas_longform(s->parakeet_ctx))) {
             parakeet_orchestrate_opts oo;
             oo.chunk_seconds_explicit = s->parakeet_force_chunk_seconds > 0;
             oo.chunk_seconds = s->parakeet_force_chunk_seconds > 0 ? s->parakeet_force_chunk_seconds : 0;
@@ -6677,9 +6791,12 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
             int64_t min_gap_cs = 100;
             if (const char* e = getenv("CRISPASR_GAP_FILL_MIN_CS"))
                 min_gap_cs = std::max((int64_t)30, (int64_t)atoi(e));
-            bool gap_fill = true;
-            if (const char* e = getenv("CRISPASR_GAP_FILL"))
-                gap_fill = atoi(e) != 0;
+            // #605: same policy as the CLI (src/core/gap_fill_policy.h). Haas-ja
+            // (KDA predictor) has no #89 drop and defaults off; a recovery must
+            // clear the confidence gate; a refill repeating the word at the
+            // seam is dropped.
+            const bool gap_fill = core_gap_fill::enabled(!parakeet_predictor_is_kda(s->parakeet_ctx));
+            const float min_conf = core_gap_fill::min_run_confidence();
             constexpr int64_t kEdgePadCs = 20;
             constexpr int64_t kCoverSlopCs = 30;
 
@@ -6701,10 +6818,13 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
                 // Gap-fill rounds within this slice.
                 for (int round = 0; gap_fill && round < 2; ++round) {
                     std::vector<std::pair<int64_t, int64_t>> merged;
+                    std::vector<std::pair<int64_t, std::string>> seam;
                     {
                         std::vector<std::pair<int64_t, int64_t>> cov;
-                        for (const auto& w : sw)
+                        for (const auto& w : sw) {
                             cov.push_back({w.t0, std::max(w.t1, w.t0 + 1)});
+                            seam.push_back({w.t0, core_gap_fill::norm_word(w.text)});
+                        }
                         std::sort(cov.begin(), cov.end());
                         for (auto& iv : cov) {
                             if (!merged.empty() && iv.first <= merged.back().second + kCoverSlopCs)
@@ -6734,6 +6854,7 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
                             continue;
                         std::vector<parakeet_session_owned_word> fw;
                         run_window(w0, w1, win0_cs, fw);
+                        std::vector<parakeet_session_owned_word> run;
                         for (auto& w : fw) {
                             const int64_t mid = (w.t0 + w.t1) / 2;
                             if (mid < g.first - kCoverSlopCs || mid >= g.second + kCoverSlopCs)
@@ -6744,11 +6865,23 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
                                     covered = true;
                                     break;
                                 }
-                            if (!covered) {
-                                sw.push_back(std::move(w));
-                                recovered = true;
-                            }
+                            if (covered ||
+                                core_gap_fill::is_seam_duplicate(w.t0, core_gap_fill::norm_word(w.text), seam))
+                                continue;
+                            run.push_back(std::move(w));
                         }
+                        std::vector<float> conf;
+                        for (const auto& w : run)
+                            for (const auto& tk : w.native_tokens)
+                                if (!core_gap_fill::is_blank(tk.text))
+                                    conf.push_back(tk.p);
+                        if (run.empty() || !core_gap_fill::run_is_confident(conf, min_conf))
+                            continue;
+                        for (auto& w : run) {
+                            seam.push_back({w.t0, core_gap_fill::norm_word(w.text)});
+                            sw.push_back(std::move(w));
+                        }
+                        recovered = true;
                     }
                     if (!recovered)
                         break;
@@ -6969,12 +7102,21 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
 #endif
 #ifdef CA_HAVE_GIGAAM
     if (s->backend == "gigaam" && s->gigaam_ctx) {
-        // GigaAM-v3 is Russian-only, so the sticky source_language is not a
-        // steering knob here; it is ignored on purpose.
+        // GigaAM-v3 / v4 have no language input, so the sticky
+        // source_language is not a steering knob for them; it is ignored on
+        // purpose. Multilingual-v2 takes it as its hint: the per-call language
+        // wins, then the sticky one, then "auto".
         // The transducer's per-frame symbol cap is this backend's only decode
         // knob — forward it here too, not just in the CLI adapter (#292: a fix
         // made in one surface never reaches bindings/server).
         gigaam_set_max_symbols(s->gigaam_ctx, s->max_new_tokens);
+        if (gigaam_n_languages(s->gigaam_ctx) > 0) {
+            const char* hint = lang_set ? language : (s->source_language.empty() ? "auto" : s->source_language.c_str());
+            if (gigaam_set_language(s->gigaam_ctx, hint) != 0) {
+                delete r;
+                return nullptr;
+            }
+        }
         gigaam_result* gr = gigaam_transcribe_ex(s->gigaam_ctx, pcm, n_samples, 0);
         if (!gr) {
             delete r;
@@ -7095,7 +7237,7 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
         // (default true).
         const std::string src = lang_set ? lang : (!s->source_language.empty() ? s->source_language : "en");
         const std::string tgt = !s->target_language.empty() ? s->target_language : src;
-        if (s->beam_size > 1)
+        if (s->beam_size_explicit)
             canary_set_beam_size(s->canary_ctx, s->beam_size);
         canary_set_max_new_tokens(s->canary_ctx, s->max_new_tokens); // #292
         // Same routing as the CLI adapter: canary_transcribe_streamed follows
@@ -7133,7 +7275,7 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
 #endif
 #ifdef CA_HAVE_CANARY_QWEN
     if (s->backend == "canary-qwen" && s->canary_qwen_ctx) {
-        if (s->beam_size > 1)
+        if (s->beam_size_explicit)
             canary_qwen_set_beam_size(s->canary_qwen_ctx, s->beam_size);
         canary_qwen_set_max_new_tokens(s->canary_qwen_ctx, s->max_new_tokens); // #292
         canary_qwen_result* cqr = canary_qwen_transcribe_ex(s->canary_qwen_ctx, pcm, n_samples);
@@ -7346,9 +7488,10 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
         // Like VibeVoice, opt in to using session hotwords as free-form context.
         const char* context_env = getenv("CRISPASR_QWEN3_HOTWORDS_AS_CONTEXT");
         const bool hotwords_as_context = qwen3_system_hotwords && context_env && atoi(context_env) != 0;
-        std::string text = core_qwen3_prompt::build(N_enc, sys_instruction, s->ask, assistant_prefill,
-                                                    qwen3_system_hotwords && !hotwords_as_context ? s->hotwords : "",
-                                                    hotwords_as_context ? s->hotwords : "");
+        std::string text = core_qwen3_prompt::build(
+            N_enc, core_qwen3_prompt::with_system_prefix(qwen3_asr_system_prefix(s->qwen3_ctx), sys_instruction),
+            s->ask, assistant_prefill, qwen3_system_hotwords && !hotwords_as_context ? s->hotwords : "",
+            hotwords_as_context ? s->hotwords : "");
         if (raon) { // RaonPipeline.stt; --ask replaces the instruction
             const std::string eff_lang = lang_set ? lang : s->source_language;
             static bool warned = false;
@@ -7538,7 +7681,7 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
         const std::string src = lang_set ? lang : (!s->source_language.empty() ? s->source_language : "en");
         cohere_set_max_new_tokens(s->cohere_ctx, s->max_new_tokens);
         cohere_set_frequency_penalty(s->cohere_ctx, s->frequency_penalty);
-        if (s->beam_size > 1)
+        if (s->beam_size_explicit)
             cohere_set_beam_size(s->cohere_ctx, s->beam_size);
         cohere_result* cr = cohere_transcribe_ex(s->cohere_ctx, pcm, n_samples, src.c_str(), 0);
         if (!cr) {
@@ -7939,6 +8082,7 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
         // (CLI: --context; here the comma-separated hotword list is spliced
         // into the prompt's "with extra info:" slot, PR #223 / issue #224).
         const char* vv_context = s->hotwords.empty() ? nullptr : s->hotwords.c_str();
+        vibevoice_set_frequency_penalty(s->vibevoice_ctx, s->frequency_penalty); // #610
         vibevoice_result* vr = vibevoice_transcribe_with_probs_and_context(s->vibevoice_ctx, vv_pcm, vv_n, vv_context);
         if (!vr || !vr->text) {
             if (vr)
@@ -7989,8 +8133,10 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
             const std::vector<std::vector<int>> tok_of = core_vibevoice::assign_tokens(utts, tok_texts);
             // The blob parsed as a transcript. Recorded BEFORE the filter so a
             // response carrying only non-speech markers reports "no speech"
-            // rather than falling through to the raw JSON blob (#369).
-            parsed = !utts.empty();
+            // rather than falling through to the raw JSON blob (#369). An
+            // answer cut off before any Content is a transcript too: its raw
+            // JSON is never segment text (#610).
+            parsed = !utts.empty() || core_vibevoice::looks_like_transcript(raw_text);
             for (size_t u = 0; u < utts.size(); u++) {
                 if (core_vibevoice::is_non_speech_marker(utts[u].text))
                     continue;
@@ -8026,6 +8172,8 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
                 seg_toks.reserve(tok_of[u].size());
                 for (int idx : tok_of[u])
                     seg_toks.push_back(toks[(size_t)idx]);
+                // Same loop collapse as the Content text (#610).
+                filter_tokens_by_ngram_collapse(seg_toks);
                 seg.words = emit_words_from_tokens(seg_toks);
                 seg.tokens = std::move(seg_toks);
                 r->segments.push_back(std::move(seg));
@@ -8133,7 +8281,7 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
     if ((s->backend == "glm-asr" || s->backend == "glmasr" || s->backend == "glm" || s->backend == "glm_asr") &&
         s->glmasr_ctx) {
         // PLAN §90: session beam_size → glm-asr's per-context setter.
-        if (s->beam_size > 1) {
+        if (s->beam_size_explicit) {
             glm_asr_set_beam_size((glm_asr_context*)s->glmasr_ctx, s->beam_size);
         }
         // ask > language instruction > default (mirrors crispasr_backend_glm_asr.cpp).
@@ -8201,7 +8349,7 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
         // per-context setter so session-API consumers (CrisperWeaver's
         // worker pool, Rust/Node bindings) get the same beam search
         // the CLI does. 1 = greedy = no-op at the backend level.
-        if (s->beam_size > 1) {
+        if (s->beam_size_explicit) {
             kyutai_stt_set_beam_size((kyutai_stt_context*)s->kyutai_ctx, s->beam_size);
         }
         // Forward the caller's PCM rate so kyutai skips 16k→24k resample
@@ -8244,7 +8392,7 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
 #ifdef CA_HAVE_FIRERED
     if ((s->backend == "firered-asr" || s->backend == "firered") && s->firered_ctx) {
         // PLAN §90: session beam_size → firered's per-context setter.
-        if (s->beam_size > 1) {
+        if (s->beam_size_explicit) {
             firered_asr_set_beam_size((firered_asr_context*)s->firered_ctx, s->beam_size);
         }
         firered_asr_result* fr =
@@ -8325,7 +8473,7 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
 #ifdef CA_HAVE_MOONSHINE
     if (s->backend == "moonshine" && s->moonshine_ctx) {
         // PLAN §90: session beam_size → moonshine's per-context setter.
-        if (s->beam_size > 1) {
+        if (s->beam_size_explicit) {
             moonshine_set_beam_size((moonshine_context*)s->moonshine_ctx, s->beam_size);
         }
         // #292: forward the session's max_new_tokens (0 keeps the 194 default).
@@ -8359,7 +8507,7 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
         // PLAN §90: session beam_size → omniasr's per-context setter.
         // Effective only on the LLM variant (CTC has no beam path);
         // the CTC fall-through below silently ignores the setting.
-        if (s->beam_size > 1) {
+        if (s->beam_size_explicit) {
             omniasr_set_beam_size((omniasr_context*)s->omniasr_ctx, s->beam_size);
         }
         // LLM variant produces per-token probs; CTC variant returns nullptr
@@ -8431,7 +8579,7 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
 #endif
 #ifdef CA_HAVE_FUNASR
         if (!text && s->backend == "funasr" && s->funasr_ctx) {
-            if (s->beam_size > 1)
+            if (s->beam_size_explicit)
                 funasr_set_beam_size(s->funasr_ctx, s->beam_size);
             if (!s->source_language.empty())
                 funasr_set_language(s->funasr_ctx, s->source_language.c_str());
@@ -8468,6 +8616,8 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
         if (!text && s->backend == "sensevoice" && s->sensevoice_ctx) {
             if (s->beam_size > 1)
                 sensevoice_set_beam_size(s->sensevoice_ctx, s->beam_size, /*gamma=*/2.3f);
+            else if (s->beam_size_explicit)
+                sensevoice_set_beam_size(s->sensevoice_ctx, 1, /*gamma=*/0.0f);
             const char* lang = s->source_language.empty() ? nullptr : s->source_language.c_str();
             text = sensevoice_transcribe(s->sensevoice_ctx, pcm, n_samples, lang, /*use_itn=*/true);
             need_free = true;
@@ -8488,7 +8638,7 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
         }
 #endif
         if (!text && s->backend == "moonshine-streaming" && s->moonshine_streaming_ctx) {
-            if (s->beam_size > 1)
+            if (s->beam_size_explicit)
                 moonshine_streaming_set_beam_size((moonshine_streaming_context*)s->moonshine_streaming_ctx,
                                                   s->beam_size);
             moonshine_streaming_result* msr = moonshine_streaming_transcribe_with_probs(
@@ -8517,7 +8667,7 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
 #endif
 #ifdef CA_HAVE_GEMMA4_E2B
         if (!text && s->backend == "gemma4-e2b" && s->gemma4_e2b_ctx) {
-            if (s->beam_size > 1)
+            if (s->beam_size_explicit)
                 gemma4_e2b_set_beam_size((gemma4_e2b_context*)s->gemma4_e2b_ctx, s->beam_size);
             gemma4_e2b_set_ask((gemma4_e2b_context*)s->gemma4_e2b_ctx, s->ask.empty() ? nullptr : s->ask.c_str());
             const std::string src = lang_set ? lang : (!s->source_language.empty() ? s->source_language : "");
@@ -8623,6 +8773,17 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
             // nowhere to inject an ask/language hint. Both are ignored.
             hojo_asr_set_max_new_tokens(s->hojo_asr_ctx, s->max_new_tokens); // #292
             text = hojo_asr_transcribe(s->hojo_asr_ctx, pcm, n_samples);
+            need_free = true;
+        }
+#endif
+#ifdef CA_HAVE_JAIS_ASR
+        if (!text && s->jais_asr_ctx) {
+            // Language → decision-tag prefill ([EG], [en], ...); unknown → model decides.
+            const std::string eff_lang = lang_set ? lang : s->source_language;
+            if (!jais_asr_set_language(s->jais_asr_ctx, eff_lang.c_str()))
+                jais_asr_set_language(s->jais_asr_ctx, "auto");
+            jais_asr_set_max_new_tokens(s->jais_asr_ctx, s->max_new_tokens);
+            text = jais_asr_transcribe(s->jais_asr_ctx, pcm, n_samples);
             need_free = true;
         }
 #endif
@@ -9179,6 +9340,42 @@ CA_EXPORT int crispasr_text_detect_language(const char* text, const char* model_
 struct crispasr_align_result {
     std::vector<CrispasrAlignedWord> words;
 };
+
+struct crispasr_ultra_align_result {
+    std::vector<CrispasrUltraAlignedWord> words;
+};
+
+CA_EXPORT crispasr_ultra_align_result* crispasr_align_words_ultra_abi(const char* aligner_model, const char* head_model,
+                                                                      const char* transcript, const float* samples,
+                                                                      int32_t n_samples, int32_t n_threads) {
+    if (!aligner_model || !head_model || !transcript || !samples || n_samples <= 0)
+        return nullptr;
+    try {
+        auto result = std::make_unique<crispasr_ultra_align_result>();
+        if (!crispasr_align_words_ultra(aligner_model, head_model, transcript, samples, n_samples, n_threads,
+                                        result->words))
+            return nullptr;
+        return result.release();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+CA_EXPORT int crispasr_ultra_align_result_n_words(const crispasr_ultra_align_result* r) {
+    return r ? static_cast<int>(r->words.size()) : 0;
+}
+CA_EXPORT const char* crispasr_ultra_align_result_word_text(const crispasr_ultra_align_result* r, int i) {
+    return r && i >= 0 && static_cast<size_t>(i) < r->words.size() ? r->words[i].text.c_str() : "";
+}
+CA_EXPORT double crispasr_ultra_align_result_word_start_ms(const crispasr_ultra_align_result* r, int i) {
+    return r && i >= 0 && static_cast<size_t>(i) < r->words.size() ? r->words[i].start_ms : 0.0;
+}
+CA_EXPORT double crispasr_ultra_align_result_word_end_ms(const crispasr_ultra_align_result* r, int i) {
+    return r && i >= 0 && static_cast<size_t>(i) < r->words.size() ? r->words[i].end_ms : 0.0;
+}
+CA_EXPORT void crispasr_ultra_align_result_free(crispasr_ultra_align_result* r) {
+    delete r;
+}
 
 CA_EXPORT crispasr_align_result* crispasr_align_words_abi(const char* aligner_model, const char* transcript,
                                                           const float* samples, int32_t n_samples, int64_t t_offset_cs,
@@ -9787,10 +9984,12 @@ extern "C" int crispasr_audio_load_at_rate(const char* path, int target_rate, fl
 // One behaviour, one audit trail.
 //
 // So the write still happens — but inside the library, once, in the system temp
-// directory, and it is cleaned up on every exit path. The caller's problem
-// (materialising and reaping temp files around a Vec<f32>) is solved; the
-// library's own IO is an implementation detail that per-backend PCM routes can
-// remove later without changing this signature.
+// directory. Some backends (VibeVoice) keep only the PATH and read the WAV at
+// synthesis time (#608), so the file lives until the next set_voice_samples
+// call or crispasr_session_close; a failed set_voice removes it at once. The
+// caller's problem (materialising and reaping temp files around a Vec<f32>) is
+// solved; the library's own IO is an implementation detail that per-backend PCM
+// routes can remove later without changing this signature.
 CA_EXPORT int crispasr_session_set_voice_samples(crispasr_session* s, const float* pcm, int32_t n_samples,
                                                  int32_t sample_rate, const char* ref_text_or_null) {
     if (!s || !pcm || n_samples <= 0 || sample_rate <= 0)
@@ -9825,7 +10024,15 @@ CA_EXPORT int crispasr_session_set_voice_samples(crispasr_session* s, const floa
     }
 
     const int rc = crispasr_session_set_voice(s, tmp.string().c_str(), ref_text_or_null);
-    std::filesystem::remove(tmp, ec); // best effort; the reference is already loaded
+    if (rc != 0) {
+        std::filesystem::remove(tmp, ec); // nothing references it
+        return rc;
+    }
+    if (!s->last_voice_samples_tmp_wav.empty()) {
+        // The previous reference is superseded; its backend state was replaced above.
+        std::filesystem::remove(s->last_voice_samples_tmp_wav, ec); // best effort
+    }
+    s->last_voice_samples_tmp_wav = tmp;
     return rc;
 }
 
@@ -9944,6 +10151,10 @@ CA_EXPORT int crispasr_session_set_voice(crispasr_session* s, const char* path, 
 #ifdef CA_HAVE_MIOTTS
     if (s->miotts_ctx)
         return miotts_load_preset_embedding(s->miotts_ctx, path);
+#endif
+#ifdef CA_HAVE_ZONOS3
+    if (s->zonos3_ctx)
+        return zonos3_tts_load_speaker_embedding(s->zonos3_ctx, path);
 #endif
 #ifdef CA_HAVE_VOXTRAL_TTS
     if (s->voxtral_tts_ctx) {
@@ -10084,12 +10295,8 @@ CA_EXPORT int crispasr_session_set_voice(crispasr_session* s, const char* path, 
 #ifdef CA_HAVE_VIBEVOICE
     if (s->vibevoice_ctx) {
         if (ends_with_wav(path)) {
-            // 1.5B/7B base model: WAV reference → env var for vibevoice_synthesize
-#if defined(_WIN32)
-            _putenv_s("CRISPASR_VIBEVOICE_VOICE_AUDIO", path);
-#else
-            setenv("CRISPASR_VIBEVOICE_VOICE_AUDIO", path, 1);
-#endif
+            // Keep references on the session context; never leak them to another session.
+            vibevoice_set_reference_wav(s->vibevoice_ctx, path);
             return 0;
         }
         return vibevoice_load_voice(s->vibevoice_ctx, path);
@@ -10821,6 +11028,15 @@ static float* crispasr_session_synthesize_raw_impl(crispasr_session* s, const ch
     if (s->miotts_ctx) {
         int n = 0;
         float* pcm = miotts_synthesize(s->miotts_ctx, text, &n);
+        if (out_n_samples)
+            *out_n_samples = n;
+        return pcm;
+    }
+#endif
+#ifdef CA_HAVE_ZONOS3
+    if (s->zonos3_ctx) {
+        int n = 0;
+        float* pcm = zonos3_tts_synthesize(s->zonos3_ctx, text, &n);
         if (out_n_samples)
             *out_n_samples = n;
         return pcm;
@@ -11653,7 +11869,7 @@ CA_EXPORT char* crispasr_session_translate_text(crispasr_session* s, const char*
 #endif
 #ifdef CA_HAVE_T5_TRANSLATE
     if (s->t5_translate_ctx) {
-        if (s->beam_size > 1)
+        if (s->beam_size_explicit)
             t5_translate_set_beam_size(s->t5_translate_ctx, s->beam_size);
         // MADLAD-400 picks the target language from a "<2xx> " tag
         // prepended to the source (t5_translate expects the caller to do
@@ -12091,6 +12307,23 @@ CA_EXPORT int crispasr_session_separate(crispasr_session* s, const float* pcm_st
         return s->mini_bsr_last_result ? s->mini_bsr_last_result->n_sources : -1;
     }
 #endif
+#ifdef CA_HAVE_VOICE_ISOLATOR
+    if (s->vi_ctx) {
+        s->vi_stems.clear();
+        s->vi_n_samples = 0;
+        voice_isolator_result* r = voice_isolator_separate(s->vi_ctx, pcm_stereo, n_samples, /*in_channels=*/2);
+        if (!r)
+            return -1;
+        s->vi_stems.assign((size_t)r->n_sources, std::vector<float>((size_t)r->n_samples * 2));
+        for (int k = 0; k < r->n_sources; k++)
+            for (int i = 0; i < r->n_samples; i++)
+                s->vi_stems[k][2 * (size_t)i] = s->vi_stems[k][2 * (size_t)i + 1] = r->sources[k][i];
+        s->vi_n_samples = r->n_samples;
+        const int n = r->n_sources;
+        voice_isolator_result_free(r);
+        return n;
+    }
+#endif
     return -1;
 }
 
@@ -12113,6 +12346,10 @@ CA_EXPORT int crispasr_session_separate_n_stems(crispasr_session* s) {
     if (s->mini_bsr_last_result)
         return s->mini_bsr_last_result->n_sources;
 #endif
+#ifdef CA_HAVE_VOICE_ISOLATOR
+    if (!s->vi_stems.empty())
+        return (int)s->vi_stems.size();
+#endif
     return 0;
 }
 
@@ -12134,6 +12371,10 @@ CA_EXPORT const char* crispasr_session_separate_stem_name(crispasr_session* s, i
 #ifdef CA_HAVE_MINI_BS_ROFORMER
     if (s->mini_bsr_last_result && stem_idx >= 0 && stem_idx < s->mini_bsr_last_result->n_sources)
         return s->mini_bsr_last_result->source_names[stem_idx];
+#endif
+#ifdef CA_HAVE_VOICE_ISOLATOR
+    if (s->vi_ctx && stem_idx >= 0 && stem_idx < (int)s->vi_stems.size())
+        return voice_isolator_source_name(s->vi_ctx, stem_idx);
 #endif
     return nullptr;
 }
@@ -12169,6 +12410,13 @@ CA_EXPORT const float* crispasr_session_separate_stem(crispasr_session* s, int s
         return s->mini_bsr_last_result->sources[stem_idx];
     }
 #endif
+#ifdef CA_HAVE_VOICE_ISOLATOR
+    if (stem_idx >= 0 && stem_idx < (int)s->vi_stems.size()) {
+        if (out_n_samples)
+            *out_n_samples = s->vi_n_samples;
+        return s->vi_stems[stem_idx].data();
+    }
+#endif
     if (out_n_samples)
         *out_n_samples = 0;
     return nullptr;
@@ -12192,6 +12440,10 @@ CA_EXPORT int crispasr_session_separate_sample_rate(crispasr_session* s) {
 #ifdef CA_HAVE_MINI_BS_ROFORMER
     if (s->mini_bsr_ctx)
         return mini_bs_roformer_sample_rate(s->mini_bsr_ctx);
+#endif
+#ifdef CA_HAVE_VOICE_ISOLATOR
+    if (s->vi_ctx)
+        return voice_isolator_sample_rate(s->vi_ctx);
 #endif
     return 0;
 }
@@ -12882,6 +13134,11 @@ CA_EXPORT void crispasr_session_close(crispasr_session* s) {
         if (g_stream_session == s)
             g_stream_session = nullptr;
     }
+
+    if (!s->last_voice_samples_tmp_wav.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(s->last_voice_samples_tmp_wav, ec); // best effort
+    }
 #ifdef CA_HAVE_FIREREDPUNC
     if (s->punc_ctx)
         fireredpunc_free((fireredpunc_context*)s->punc_ctx);
@@ -13005,6 +13262,10 @@ CA_EXPORT void crispasr_session_close(crispasr_session* s) {
     if (s->miotts_ctx)
         miotts_free(s->miotts_ctx);
 #endif
+#ifdef CA_HAVE_ZONOS3
+    if (s->zonos3_ctx)
+        zonos3_tts_free(s->zonos3_ctx);
+#endif
 #ifdef CA_HAVE_ARKTTS
     if (s->arktts_ctx)
         arktts_free(s->arktts_ctx);
@@ -13080,6 +13341,10 @@ CA_EXPORT void crispasr_session_close(crispasr_session* s) {
         mini_bs_roformer_result_free(s->mini_bsr_last_result);
     if (s->mini_bsr_ctx)
         mini_bs_roformer_free(s->mini_bsr_ctx);
+#endif
+#ifdef CA_HAVE_VOICE_ISOLATOR
+    if (s->vi_ctx)
+        voice_isolator_free(s->vi_ctx);
 #endif
 #ifdef CA_HAVE_RVC_SVC
     if (s->rvc_last)
@@ -13272,6 +13537,10 @@ CA_EXPORT void crispasr_session_close(crispasr_session* s) {
 #ifdef CA_HAVE_MOSS_TRANSCRIBE
     if (s->moss_transcribe_ctx)
         moss_transcribe_free(s->moss_transcribe_ctx);
+#ifdef CA_HAVE_JAIS_ASR
+    if (s->jais_asr_ctx)
+        jais_asr_free(s->jais_asr_ctx);
+#endif
 #endif
 #ifdef CA_HAVE_MOSS_DIARIZE
     if (s->moss_diarize_ctx)
@@ -13741,6 +14010,13 @@ CA_EXPORT int crispasr_session_set_temperature(crispasr_session* s, float temper
         touched++;
     }
 #endif
+#ifdef CA_HAVE_ZONOS3
+    if (s->zonos3_ctx) {
+        zonos3_tts_set_temperature(s->zonos3_ctx, temperature);
+        zonos3_tts_set_seed(s->zonos3_ctx, (uint32_t)seed);
+        touched++;
+    }
+#endif
 #ifdef CA_HAVE_ARKTTS
     if (s->arktts_ctx) {
         arktts_set_temperature(s->arktts_ctx, temperature);
@@ -13883,6 +14159,12 @@ CA_EXPORT int crispasr_session_set_tts_seed(crispasr_session* s, uint64_t seed) 
 #ifdef CA_HAVE_MIOTTS
     if (s->miotts_ctx) {
         miotts_set_seed(s->miotts_ctx, seed);
+        touched++;
+    }
+#endif
+#ifdef CA_HAVE_ZONOS3
+    if (s->zonos3_ctx) {
+        zonos3_tts_set_seed(s->zonos3_ctx, (uint32_t)seed);
         touched++;
     }
 #endif

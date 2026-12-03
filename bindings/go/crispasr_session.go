@@ -2,7 +2,7 @@ package whisper
 
 // Minimal TTS + S2S surface for the Go binding. Exposes the unified
 // CrispASR Session API for TTS-capable backends (kokoro, vibevoice,
-// qwen3-tts, moss-tts, orpheus, chatterbox, csm, dia, zonos-tts, speecht5, fastpitch,
+// qwen3-tts, moss-tts, orpheus, chatterbox, csm, dia, zonos-tts, zonos3, speecht5, fastpitch,
 // bananamind-tts, melotts, piper, parler-tts, outetts, indextts, voxcpm2-tts,
 // cosyvoice3-tts, pocket-tts, f5-tts, bark, kugelaudio, tada, lfm2-audio,
 // dots-tts, fireredtts3, ...)
@@ -1878,11 +1878,11 @@ func VADSegments(vadModelPath string, pcm []float32, sampleRate int, threshold f
 		return nil, nil
 	}
 	defer C.crispasr_vad_free(outSpans)
-	// outSpans is a flat array of [t0, t1, t0, t1, ...] with n pairs
+	// The legacy C ABI returns centiseconds; VADSpan exposes seconds.
 	spans := make([]VADSpan, int(n))
 	raw := unsafe.Slice((*float32)(unsafe.Pointer(outSpans)), int(n)*2)
 	for i := 0; i < int(n); i++ {
-		spans[i] = VADSpan{T0: float64(raw[i*2]), T1: float64(raw[i*2+1])}
+		spans[i] = VADSpan{T0: float64(raw[i*2]) / 100.0, T1: float64(raw[i*2+1]) / 100.0}
 	}
 	return spans, nil
 }
@@ -2588,7 +2588,7 @@ func DetectBackendFromGGUF(path string) (string, error) {
 	return C.GoString(&out[0]), nil
 }
 
-// EnhanceAudioRnnoise applies RNNoise denoising to 48 kHz mono PCM.
+// EnhanceAudioRnnoise applies RNNoise denoising to 16 kHz mono PCM; output is also 16 kHz.
 func EnhanceAudioRnnoise(pcm []float32) ([]float32, error) {
 	out := make([]float32, len(pcm))
 	rc := C.crispasr_enhance_audio_rnnoise(
